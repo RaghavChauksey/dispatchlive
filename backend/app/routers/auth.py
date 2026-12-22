@@ -1,4 +1,6 @@
-from datetime import datetime, timezone
+import hashlib
+import secrets
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
@@ -12,31 +14,38 @@ from app.auth import (
     get_current_user,
     get_user_roles,
 )
-from app.config import get_settings
 from app.db import get_db
-from app.models import Device, Organisation, Rider, Role, User, UserRole, Vehicle
+from app.models import Device, Organisation, Rider, Role, StaffInvite, User, UserRole
 from app.rbac import ROLES, assert_same_org, require_permission
-from app.schemas import DeviceBindRequest, LoginRequest, RefreshRequest, RegisterRequest, TokenResponse
+from app.schemas import (
+    DeviceBindRequest,
+    InviteRegisterRequest,
+    LoginRequest,
+    RefreshRequest,
+    RegisterRequest,
+    StaffInviteCreate,
+    TokenResponse,
+)
 from app.security import encrypt_pii, hash_password, verify_password
 from app.services.audit import write_audit_log
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
+def _hash_invite_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
 @router.post("/register", response_model=TokenResponse, status_code=201)
 async def register(payload: RegisterRequest, request: Request, db: AsyncSession = Depends(get_db)):
-    settings = get_settings()
+    """Public signup ALWAYS creates a customer. Ignores any role field sent by the client."""
     email = payload.email.lower().strip()
-    role_name = payload.role.lower().strip()
-
-    if role_name in ("admin", "dispatcher") and settings.app_env == "prod" and not settings.allow_admin_self_register:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin/dispatcher self-registration is disabled in production")
+    role_name = "customer"  # NEVER trust client-supplied role
 
     existing = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
     if existing:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="An account with this email already exists. Please sign in.")
 
-    # Use default organisation or bootstrap one automatically for fresh DBs
     org = (await db.execute(select(Organisation).order_by(Organisation.created_at.asc()))).scalars().first()
     if not org:
         org = Organisation(name="Metro Express Delivery", slug="metro-express", auto_assign_enabled=False, location_retention_days=30)
@@ -64,32 +73,6 @@ async def register(payload: RegisterRequest, request: Request, db: AsyncSession 
     await db.flush()
     db.add(UserRole(org_id=org.id, user_id=user.id, role_id=role_obj.id))
 
-    rider_id: str | None = None
-    if role_name == "rider":
-        vehicle = Vehicle(
-            org_id=org.id,
-            plate_number=f"KA-01-NEW-{user.id[:4].upper()}",
-            vehicle_type="ev_scooter",
-            capacity_kg=30.0,
-            capacity_vol=0.4,
-            cold_chain=False,
-        )
-        db.add(vehicle)
-        await db.flush()
-        rider = Rider(
-            org_id=org.id,
-            user_id=user.id,
-            vehicle_id=vehicle.id,
-            on_shift=False,
-            status="offline",
-            active_device_id=payload.device_uid,
-            last_lat=12.9716,
-            last_lng=77.5946,
-        )
-        db.add(rider)
-        await db.flush()
-        rider_id = rider.id
-
     access = create_access_token(user, [role_name], device_id=payload.device_uid)
     refresh = create_refresh_token(user, device_id=payload.device_uid)
 
@@ -101,7 +84,7 @@ async def register(payload: RegisterRequest, request: Request, db: AsyncSession 
         action="auth.register",
         resource_type="user",
         resource_id=user.id,
-        after_state={"email": email, "role": role_name},
+        after_state={"email": email, "role": role_name, "ignored_client_role": payload.role},
         ip_address=request.client.host if request.client else None,
         device_id=payload.device_uid,
     )
@@ -117,7 +100,115 @@ async def register(payload: RegisterRequest, request: Request, db: AsyncSession 
             "full_name": user.full_name,
             "role": role_name,
             "roles": [role_name],
-            "rider_id": rider_id,
+            "mfa_enabled": user.mfa_enabled,
+        },
+    )
+
+
+@router.post("/invites", status_code=201)
+async def create_staff_invite(
+    payload: StaffInviteCreate,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Admin/super_admin creates a single-use staff invite (random token stored SHA-256 hashed)."""
+    require_permission(user.role, "users:manage")
+    raw_token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=payload.expires_hours)
+    invite = StaffInvite(
+        org_id=user.org_id,
+        email=payload.email.lower().strip(),
+        role_name=payload.role,
+        token_hash=_hash_invite_token(raw_token),
+        expires_at=expires_at,
+        created_by=user.id,
+    )
+    db.add(invite)
+    await db.flush()
+    await write_audit_log(
+        db,
+        org_id=user.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="auth.invite.create",
+        resource_type="staff_invite",
+        resource_id=invite.id,
+        after_state={"email": invite.email, "role": invite.role_name, "expires_at": expires_at.isoformat()},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {
+        "id": invite.id,
+        "email": invite.email,
+        "role": invite.role_name,
+        "invite_token": raw_token,  # Returned once only; DB stores SHA-256 hash
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+@router.post("/register-invite", response_model=TokenResponse, status_code=201)
+async def register_with_invite(payload: InviteRegisterRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    token_hash = _hash_invite_token(payload.invite_token.strip())
+    invite = (await db.execute(select(StaffInvite).where(StaffInvite.token_hash == token_hash))).scalar_one_or_none()
+    if not invite:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid invite token")
+    if invite.used_at is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Invite token has already been used")
+    exp = invite.expires_at if invite.expires_at.tzinfo else invite.expires_at.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) > exp:
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Invite token has expired")
+
+    existing = (await db.execute(select(User).where(User.email == invite.email))).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="User already exists for this invite email")
+
+    role_obj = (await db.execute(select(Role).where(Role.org_id == invite.org_id, Role.name == invite.role_name))).scalar_one_or_none()
+    if not role_obj:
+        role_obj = Role(org_id=invite.org_id, name=invite.role_name)
+        db.add(role_obj)
+        await db.flush()
+
+    user = User(
+        org_id=invite.org_id,
+        email=invite.email,
+        full_name=payload.full_name.strip(),
+        phone_enc=encrypt_pii(payload.phone) if payload.phone else None,
+        password_hash=hash_password(payload.password),
+        is_active=True,
+    )
+    db.add(user)
+    await db.flush()
+    db.add(UserRole(org_id=invite.org_id, user_id=user.id, role_id=role_obj.id))
+    invite.used_at = datetime.now(timezone.utc)
+
+    access = create_access_token(user, [invite.role_name], device_id=payload.device_uid)
+    refresh = create_refresh_token(user, device_id=payload.device_uid)
+
+    await write_audit_log(
+        db,
+        org_id=invite.org_id,
+        actor_id=user.id,
+        actor_role=invite.role_name,
+        action="auth.register_invite",
+        resource_type="user",
+        resource_id=user.id,
+        after_state={"email": user.email, "role": invite.role_name, "invite_id": invite.id},
+        ip_address=request.client.host if request.client else None,
+        device_id=payload.device_uid,
+    )
+    await db.commit()
+
+    return TokenResponse(
+        access_token=access,
+        refresh_token=refresh,
+        user={
+            "id": user.id,
+            "org_id": user.org_id,
+            "email": user.email,
+            "full_name": user.full_name,
+            "role": invite.role_name,
+            "roles": [invite.role_name],
             "mfa_enabled": user.mfa_enabled,
         },
     )

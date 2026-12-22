@@ -27,6 +27,7 @@ logger = logging.getLogger("dispatchlive")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    settings.validate_production_secrets()
     await init_db()
     await location_cache.connect()
     yield
