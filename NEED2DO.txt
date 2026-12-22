@@ -28,17 +28,16 @@ COMPLETED (LIVE & VERIFIED)
     Python <3.13 / Docker) + enriched dispatch_decision_logs + append-only
     assignment_outcomes table (Alembic 0004_enriched_dispatch_logs.py)
 
+[x] Step 3: Real road routing, alternative routes, geocoding, live weather
+    & congestion hotspots (backend/app/routers/routing.py, MapView.tsx,
+    CustomerApp route selector, AdminApp Top 5 Congested Zones & live weather)
+    - Uses TomTom live traffic when TOMTOM_API_KEY is set; free OSRM +
+      Nominatim + Open-Meteo + rider-GPS-derived hotspots out of the box!
+    - Smoothly gliding rider markers (~900ms interpolation)
+
 ----------------------------------------------------------------
 ON HOLD (PER USER REQUEST — DO NEXT WHEN READY)
 ----------------------------------------------------------------
-[HOLD — STEP 3] Real road routing, geocoding & live traffic overlay
-    - Integrate TomTom / Mapbox / OpenRouteService (with OSRM + Open-Meteo fallback)
-    - 2-3 alternative routes (Fastest / Shortest / Avoid-traffic) + real GeoJSON polylines
-    - Live traffic congestion overlay (green/amber/red) + "Top 5 congested zones" hotspots
-    - Address autocomplete & draggable pins on the map
-    - Feed real traffic_factor & weather_factor into dispatch engine
-    - Smooth animated marker gliding between GPS pings
-
 [HOLD — STEP 4] Upgrade constraint schema & single shared eligibility function
     - Package dimensions (length_cm, width_cm, height_cm) & cargo box fit check
     - Bulky vehicle classes (tempo, tata_ace, mini_truck, van) for furniture/appliances
