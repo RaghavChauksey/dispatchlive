@@ -10,11 +10,12 @@ from app.auth import AuthUser, get_current_user
 from app.config import get_settings
 from app.db import get_db
 from app.geo import estimate_eta_minutes, haversine_meters
-from app.models import Assignment, CodLedger, DispatchDecisionLog, Order, OrderItem, ProofOfDelivery, Rider, StatusEvent, User
+from app.models import Assignment, AssignmentOutcome, CodLedger, DispatchDecisionLog, Order, OrderItem, ProofOfDelivery, Rider, StatusEvent, User
 from app.rbac import assert_same_org, require_permission
 from app.schemas import (
     AssignOrderRequest,
     OrderCreate,
+    OrderRatingRequest,
     OrderUpdate,
     ProofSubmitRequest,
     ProofUploadUrlRequest,
@@ -68,6 +69,9 @@ def _serialize_order(o: Order, role: str, include_otp: str | None = None) -> dic
         "late_alert": late,
         "sla_due_at": o.sla_due_at.isoformat() if o.sla_due_at else None,
         "eta_minutes": estimate_eta_minutes(o.pickup_lat, o.pickup_lng, o.drop_lat, o.drop_lng),
+        "customer_rating": o.customer_rating,
+        "customer_tip": o.customer_tip,
+        "customer_feedback": o.customer_feedback,
         "created_at": o.created_at.isoformat(),
         "updated_at": o.updated_at.isoformat(),
     }
@@ -636,6 +640,33 @@ async def transition_status(
         ip_address=request.client.host if request.client else None,
         device_id=payload.device_id or user.device_id,
     )
+
+    if target in ("DELIVERED", "FAILED", "CANCELLED"):
+        last_log = (
+            await db.execute(
+                select(DispatchDecisionLog)
+                .where(DispatchDecisionLog.order_id == order.id)
+                .order_by(DispatchDecisionLog.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        now_utc = datetime.now(timezone.utc)
+        created_ts = order.created_at if order.created_at.tzinfo else order.created_at.replace(tzinfo=timezone.utc)
+        sla_ts = order.sla_due_at
+        if sla_ts and sla_ts.tzinfo is None:
+            sla_ts = sla_ts.replace(tzinfo=timezone.utc)
+        db.add(
+            AssignmentOutcome(
+                org_id=order.org_id,
+                decision_log_id=last_log.id if last_log else None,
+                order_id=order.id,
+                rider_id=order.assigned_rider_id,
+                final_status=target,
+                actual_duration_min=round((now_utc - created_ts).total_seconds() / 60.0, 2),
+                on_time=(sla_ts is None or now_utc <= sla_ts) if target == "DELIVERED" else False,
+                failure_reason=payload.reason if target in ("FAILED", "CANCELLED") else None,
+            )
+        )
     await db.commit()
 
     await ws_hub.broadcast_order_event(
@@ -692,3 +723,35 @@ async def customer_track_order(
         "rider_location": rider_location,
         "eta_minutes": eta,
     }
+
+
+@router.post("/{order_id}/rate")
+async def rate_order(
+    order_id: str,
+    payload: OrderRatingRequest,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    order = await _get_authorized_order(db, order_id, user)
+    if user.role not in ("customer", "super_admin"):
+        raise HTTPException(status_code=403, detail="Only the customer can rate an order")
+    if order.status != "DELIVERED":
+        raise HTTPException(status_code=409, detail="Order can only be rated after delivery")
+
+    order.customer_rating = payload.rating
+    order.customer_tip = payload.tip
+    order.customer_feedback = payload.feedback
+    await write_audit_log(
+        db,
+        org_id=order.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="order.rate",
+        resource_type="order",
+        resource_id=order.id,
+        after_state={"rating": payload.rating, "tip": payload.tip},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {"order_id": order.id, "rating": order.customer_rating, "tip": order.customer_tip, "feedback": order.customer_feedback}

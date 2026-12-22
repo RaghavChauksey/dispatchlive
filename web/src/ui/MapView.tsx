@@ -1,24 +1,24 @@
 import { useEffect, useRef } from "react";
 import L from "leaflet";
-import { OrderItem, RiderInfo } from "../data/types";
+import { OrderRecord, RiderLocationRecord } from "../data/types";
 
 interface Props {
-  riders: RiderInfo[];
-  orders?: OrderItem[];
+  riders: RiderLocationRecord[];
+  orders?: OrderRecord[];
   height?: number;
-  focusOrder?: OrderItem | null;
-  onSelectRider?: (r: RiderInfo) => void;
-  showTraffic?: boolean;
+  focusOrder?: OrderRecord | null;
+  customerRiderPin?: { lat: number; lng: number } | null;
+  onSelectRider?: (riderId: string) => void;
 }
 
-export function MapView({ riders, orders = [], height = 380, focusOrder, onSelectRider, showTraffic }: Props) {
+export function MapView({ riders, orders = [], height = 380, focusOrder, customerRiderPin, onSelectRider }: Props) {
   const ref = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerRef = useRef<L.LayerGroup | null>(null);
 
   useEffect(() => {
     if (!ref.current || mapRef.current) return;
-    const map = L.map(ref.current, { zoomControl: true }).setView([12.9665, 77.6195], 12);
+    const map = L.map(ref.current, { zoomControl: true }).setView([12.9716, 77.5946], 12);
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: "&copy; OpenStreetMap",
       maxZoom: 18,
@@ -36,47 +36,42 @@ export function MapView({ riders, orders = [], height = 380, focusOrder, onSelec
     if (!group) return;
     group.clearLayers();
 
-    if (showTraffic) {
-      L.polyline(
-        [
-          [12.9718, 77.6412],
-          [12.9688, 77.6200],
-          [12.9665, 77.6033],
-        ],
-        { color: "#ea580c", weight: 7, opacity: 0.45, dashArray: "8 6" }
-      ).addTo(group);
-    }
-
     if (focusOrder) {
       L.polyline(
         [
-          [focusOrder.pickupLat, focusOrder.pickupLng],
-          [focusOrder.dropLat, focusOrder.dropLng],
+          [focusOrder.pickup_lat, focusOrder.pickup_lng],
+          [focusOrder.drop_lat, focusOrder.drop_lng],
         ],
-        { color: "#3f51f5", weight: 4, opacity: 0.85 }
+        { color: "#3f51f5", weight: 3, dashArray: "6 6", opacity: 0.85 }
       ).addTo(group);
-      L.circleMarker([focusOrder.pickupLat, focusOrder.pickupLng], { radius: 8, color: "#d97706", fillColor: "#f59e0b", fillOpacity: 0.9 })
-        .bindPopup(`<b>Pickup</b><br/>${focusOrder.pickup}`)
+      L.circleMarker([focusOrder.pickup_lat, focusOrder.pickup_lng], { radius: 8, color: "#d97706", fillColor: "#f59e0b", fillOpacity: 0.9 })
+        .bindPopup(`<b>Pickup</b><br/>${focusOrder.pickup_address}`)
         .addTo(group);
-      L.circleMarker([focusOrder.dropLat, focusOrder.dropLng], { radius: 8, color: "#0d9488", fillColor: "#14b8a6", fillOpacity: 0.9 })
-        .bindPopup(`<b>Drop</b><br/>${focusOrder.drop}`)
+      L.circleMarker([focusOrder.drop_lat, focusOrder.drop_lng], { radius: 8, color: "#0d9488", fillColor: "#14b8a6", fillOpacity: 0.9 })
+        .bindPopup(`<b>Drop</b><br/>${focusOrder.drop_address}`)
         .addTo(group);
+      if (customerRiderPin) {
+        L.circleMarker([customerRiderPin.lat, customerRiderPin.lng], { radius: 10, color: "#3f51f5", fillColor: "#3f51f5", fillOpacity: 0.95, weight: 2 })
+          .bindPopup("<b>Assigned Rider (Live)</b>")
+          .addTo(group);
+      }
     } else {
       for (const o of orders.filter((x) => !["DELIVERED", "CANCELLED"].includes(x.status))) {
-        L.circleMarker([o.dropLat, o.dropLng], {
+        L.circleMarker([o.drop_lat, o.drop_lng], {
           radius: 6,
-          color: o.lateAlert ? "#dc2626" : "#d97706",
-          fillColor: o.lateAlert ? "#ef4444" : "#f59e0b",
+          color: o.late_alert ? "#dc2626" : "#d97706",
+          fillColor: o.late_alert ? "#ef4444" : "#f59e0b",
           fillOpacity: 0.8,
           weight: 2,
         })
-          .bindPopup(`<b>${o.ref}</b><br/>${o.status} • ETA ${o.etaMinutes}m`)
+          .bindPopup(`<b>${o.external_ref}</b><br/>${o.status} • ETA ${o.eta_minutes}m`)
           .addTo(group);
       }
     }
 
     for (const r of riders) {
-      const color = r.staleGps ? "#dc2626" : r.status === "available" ? "#16a34a" : r.status === "busy" ? "#3f51f5" : "#64748b";
+      if (r.lat == null || r.lng == null) continue;
+      const color = r.stale_gps_alert ? "#dc2626" : r.status === "available" ? "#16a34a" : r.status === "busy" ? "#3f51f5" : "#64748b";
       const marker = L.circleMarker([r.lat, r.lng], {
         radius: 10,
         color,
@@ -84,14 +79,14 @@ export function MapView({ riders, orders = [], height = 380, focusOrder, onSelec
         fillOpacity: 0.9,
         weight: 2,
       }).bindPopup(
-        `<b>${r.vehicleIcon} ${r.name}</b><br/>${r.status.toUpperCase()} • ${r.plate}<br/>Battery: ${r.batteryPct}%${
-          r.staleGps ? "<br/><span style='color:#dc2626'>Stale GPS (&gt;60s)</span>" : ""
+        `<b>Rider ${r.rider_id.slice(0, 6)}</b><br/>${r.status.toUpperCase()}${
+          r.stale_gps_alert ? "<br/><span style='color:#dc2626'>Stale GPS (&gt;60s)</span>" : ""
         }`
       );
-      if (onSelectRider) marker.on("click", () => onSelectRider(r));
+      if (onSelectRider) marker.on("click", () => onSelectRider(r.rider_id));
       marker.addTo(group);
     }
-  }, [riders, orders, focusOrder, showTraffic, onSelectRider]);
+  }, [riders, orders, focusOrder, customerRiderPin, onSelectRider]);
 
   return (
     <div

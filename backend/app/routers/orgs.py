@@ -529,3 +529,48 @@ async def reject_rider_application(
     )
     await db.commit()
     return {"status": "rejected", "id": app_row.id}
+
+
+@router.get("/orgs/settings")
+async def get_org_settings(user: AuthUser = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    require_permission(user.role, "users:read")
+    org = (await db.execute(select(Organisation).where(Organisation.id == user.org_id))).scalar_one_or_none()
+    if not org:
+        raise HTTPException(status_code=404, detail="Organisation not found")
+    return {
+        "id": org.id,
+        "name": org.name,
+        "auto_assign_enabled": org.auto_assign_enabled,
+        "dispatch_mode": org.dispatch_mode,
+        "location_retention_days": org.location_retention_days,
+    }
+
+
+@router.get("/customers")
+async def list_customers(user: AuthUser = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    require_permission(user.role, "users:read")
+    from app.models import Order
+    from app.security import decrypt_pii, mask_phone
+
+    stmt = select(User)
+    if user.role != "super_admin":
+        stmt = stmt.where(User.org_id == user.org_id)
+    users = (await db.execute(stmt)).scalars().all()
+    out = []
+    for u in users:
+        roles = await get_user_roles(db, u.id)
+        if "customer" not in roles:
+            continue
+        ords = (await db.execute(select(Order).where(Order.customer_id == u.id))).scalars().all()
+        out.append(
+            {
+                "id": u.id,
+                "full_name": u.full_name,
+                "email": u.email,
+                "phone_masked": mask_phone(decrypt_pii(u.phone_enc)),
+                "order_count": len(ords),
+                "delivered_count": sum(1 for o in ords if o.status == "DELIVERED"),
+                "is_active": u.is_active,
+            }
+        )
+    return out

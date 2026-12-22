@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthUser, get_current_user
 from app.db import get_db
-from app.models import Assignment, DispatchDecisionLog, Order, Organisation, Rider, StatusEvent, User, Vehicle
+from app.models import Assignment, AssignmentOutcome, DispatchDecisionLog, Order, Organisation, Rider, StatusEvent, User, Vehicle
 from app.rbac import assert_same_org, require_permission
 from app.schemas import DispatchApproveRequest, DispatchSuggestRequest
 from app.services.audit import write_audit_log
@@ -118,10 +118,19 @@ async def _apply_ai_assignments(
                 org_id=o.org_id,
                 order_id=o.id,
                 rider_id=s["rider_id"],
+                chosen_vehicle_type=s.get("vehicle_type"),
                 mode=mode,
+                solver_used=s.get("solver_used") or result.get("solver"),
                 model_version=model_version,
                 predicted_score=s.get("predicted_score"),
                 predicted_eta_min=s.get("eta_minutes"),
+                confidence=s.get("confidence"),
+                route_id=s.get("route_id"),
+                route_summary=s.get("route_summary"),
+                traffic_snapshot=s.get("traffic_snapshot"),
+                weather_snapshot=s.get("weather_snapshot"),
+                cost_breakdown=s.get("cost_breakdown"),
+                safety_gates_fired=s.get("safety_gates_fired"),
                 reason=s.get("reason"),
                 feature_snapshot=s.get("features"),
                 rejected_riders=s.get("rejected_riders"),
@@ -192,10 +201,20 @@ async def list_dispatch_logs(
             "id": r.id,
             "order_id": r.order_id,
             "rider_id": r.rider_id,
+            "chosen_vehicle_type": r.chosen_vehicle_type,
             "mode": r.mode,
+            "solver_used": r.solver_used,
             "model_version": r.model_version,
             "predicted_score": r.predicted_score,
             "predicted_eta_min": r.predicted_eta_min,
+            "confidence": r.confidence,
+            "route_id": r.route_id,
+            "route_summary": r.route_summary,
+            "traffic_snapshot": r.traffic_snapshot,
+            "weather_snapshot": r.weather_snapshot,
+            "cost_breakdown": r.cost_breakdown,
+            "safety_gates_fired": r.safety_gates_fired,
+            "override_reason": r.override_reason,
             "reason": r.reason,
             "feature_snapshot": r.feature_snapshot,
             "rejected_riders": r.rejected_riders,
@@ -358,10 +377,20 @@ async def approve_suggestions(
                 org_id=order.org_id,
                 order_id=order.id,
                 rider_id=rider.id,
+                chosen_vehicle_type=item.chosen_vehicle_type,
                 mode="ai_suggested_approved",
+                solver_used=item.solver_used,
                 model_version=item.model_version,
                 predicted_score=item.predicted_score,
                 predicted_eta_min=item.predicted_eta_min,
+                confidence=item.confidence,
+                route_id=item.route_id,
+                route_summary=item.route_summary,
+                traffic_snapshot=item.traffic_snapshot,
+                weather_snapshot=item.weather_snapshot,
+                cost_breakdown=item.cost_breakdown,
+                safety_gates_fired=item.safety_gates_fired,
+                override_reason=item.override_reason,
                 reason=item.reason or "approved AI dispatch suggestion",
                 feature_snapshot=item.feature_snapshot,
                 rejected_riders=item.rejected_riders,
@@ -382,3 +411,30 @@ async def approve_suggestions(
     )
     await db.commit()
     return {"approved_count": len(approved), "approved": approved}
+
+
+@router.get("/outcomes")
+async def list_assignment_outcomes(
+    limit: int = Query(default=100, ge=1, le=500),
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    require_permission(user.role, "dispatch:suggest")
+    stmt = select(AssignmentOutcome)
+    if user.role != "super_admin":
+        stmt = stmt.where(AssignmentOutcome.org_id == user.org_id)
+    rows = (await db.execute(stmt.order_by(AssignmentOutcome.created_at.desc()).limit(limit))).scalars().all()
+    return [
+        {
+            "id": o.id,
+            "decision_log_id": o.decision_log_id,
+            "order_id": o.order_id,
+            "rider_id": o.rider_id,
+            "final_status": o.final_status,
+            "actual_duration_min": o.actual_duration_min,
+            "on_time": o.on_time,
+            "failure_reason": o.failure_reason,
+            "created_at": o.created_at.isoformat(),
+        }
+        for o in rows
+    ]
