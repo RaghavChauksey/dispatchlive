@@ -106,3 +106,20 @@ async def test_dispatch_ml_suggest_auto_assign_manual_and_logs(client, db_setup)
     assert ai_entry["model_version"] == "hgb-dispatch-v2.0-1m"
     assert ai_entry["predicted_score"] is not None
     assert ai_entry["feature_snapshot"] is not None
+    assert ai_entry["cost_breakdown"] is not None
+    assert ai_entry["chosen_vehicle_type"] is not None
+    assert ai_entry["solver_used"] is not None
+
+    # Deliver o1 and verify append-only assignment_outcomes row is created automatically
+    r1_h = await login_as(client, db_setup["emails"]["rider1"], device_uid="r1-out")
+    for st in ("ACCEPTED", "ARRIVED_PICKUP", "PICKED_UP", "IN_TRANSIT", "ARRIVED_DROP"):
+        assert (await client.post(f"/api/v1/orders/{o1['id']}/status", headers=r1_h, json={"to_status": st})).status_code == 200
+    assert (
+        await client.post(
+            f"/api/v1/orders/{o1['id']}/status",
+            headers=r1_h,
+            json={"to_status": "DELIVERED", "otp": o1["delivery_otp"]},
+        )
+    ).status_code == 200
+    outcomes = (await client.get("/api/v1/dispatch/outcomes", headers=disp_h)).json()
+    assert any(oc["order_id"] == o1["id"] and oc["final_status"] == "DELIVERED" for oc in outcomes)

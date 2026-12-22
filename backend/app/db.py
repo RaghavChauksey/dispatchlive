@@ -46,6 +46,28 @@ async def init_db() -> None:
                     """
                 )
             )
+            await conn.execute(
+                text(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_assignment_outcomes_no_update
+                    BEFORE UPDATE ON assignment_outcomes
+                    BEGIN
+                        SELECT RAISE(ABORT, 'assignment_outcomes is append-only; UPDATE is forbidden');
+                    END;
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_assignment_outcomes_no_delete
+                    BEFORE DELETE ON assignment_outcomes
+                    BEGIN
+                        SELECT RAISE(ABORT, 'assignment_outcomes is append-only; DELETE is forbidden');
+                    END;
+                    """
+                )
+            )
 
 
 async def apply_rls_context(session: AsyncSession, org_id: str | None, bypass: bool = False) -> None:

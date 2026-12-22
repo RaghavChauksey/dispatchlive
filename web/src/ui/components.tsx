@@ -81,10 +81,10 @@ export function OrderTimeline({ steps, current }: { steps: TimelineStep[]; curre
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {steps.map((s, idx) => {
-        const isCurrent = s.status === current && current !== "DELIVERED";
-        const color = STATUS_META[s.status].colorVar;
+        const isCurrent = s.to_status === current && current !== "DELIVERED";
+        const color = STATUS_META[s.to_status]?.colorVar || "var(--st-created)";
         return (
-          <div key={`${s.status}-${idx}`} style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+          <div key={`${s.to_status}-${idx}`} style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
             <div style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
               <div
                 className={isCurrent ? "pulse-dot" : undefined}
@@ -103,12 +103,11 @@ export function OrderTimeline({ steps, current }: { steps: TimelineStep[]; curre
               {idx < steps.length - 1 && <div style={{ width: 2, height: 18, background: "var(--border)" }} />}
             </div>
             <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>{s.label}</div>
-              {s.timestamp && (
-                <div className="tabular" style={{ fontSize: 11, color: "var(--muted)" }}>
-                  {s.timestamp}
-                </div>
-              )}
+              <div style={{ fontSize: 13, fontWeight: 600 }}>{STATUS_META[s.to_status]?.label || s.to_status}</div>
+              {s.reason && <div style={{ fontSize: 11, color: "var(--muted)" }}>{s.reason}</div>}
+              <div className="tabular" style={{ fontSize: 11, color: "var(--muted)" }}>
+                {new Date(s.created_at).toLocaleString()}
+              </div>
             </div>
           </div>
         );

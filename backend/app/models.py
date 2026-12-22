@@ -149,6 +149,9 @@ class Order(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     anomaly_flag: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    customer_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    customer_tip: Mapped[float | None] = mapped_column(Float, nullable=True)
+    customer_feedback: Mapped[str | None] = mapped_column(Text, nullable=True)
     sla_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
@@ -287,14 +290,41 @@ class DispatchDecisionLog(Base):
     org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organisations.id"), nullable=False)
     order_id: Mapped[str] = mapped_column(String(36), ForeignKey("orders.id"), nullable=False, index=True)
     rider_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("riders.id"), nullable=True, index=True)
+    chosen_vehicle_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     mode: Mapped[str] = mapped_column(String(32), nullable=False)  # manual | ai_auto | ai_suggested_approved | ai_unassigned
+    solver_used: Mapped[str | None] = mapped_column(String(64), nullable=True)
     model_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     predicted_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     predicted_eta_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    route_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    route_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    traffic_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    weather_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    cost_breakdown: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    safety_gates_fired: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    override_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     feature_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     rejected_riders: Mapped[list | None] = mapped_column(JSON, nullable=True)
     decided_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AssignmentOutcome(Base):
+    """Append-only outcome rows linked to dispatch decisions for honest ML retraining."""
+    __tablename__ = "assignment_outcomes"
+    __table_args__ = (Index("ix_assignment_outcomes_org_created", "org_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organisations.id"), nullable=False)
+    decision_log_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("dispatch_decision_logs.id"), nullable=True)
+    order_id: Mapped[str] = mapped_column(String(36), ForeignKey("orders.id"), nullable=False, index=True)
+    rider_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("riders.id"), nullable=True)
+    final_status: Mapped[str] = mapped_column(String(32), nullable=False)  # DELIVERED | FAILED | CANCELLED
+    actual_duration_min: Mapped[float | None] = mapped_column(Float, nullable=True)
+    on_time: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

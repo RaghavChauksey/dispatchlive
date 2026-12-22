@@ -1,161 +1,85 @@
-DispatchLive — Complete Remaining To-Do List (NEED2DO)
-======================================================
-Last updated: 2026-12-22
-Goal: Cloud-hosted, IRL-style live route-selector & multi-role dispatch platform
-      (Customer, Delivery Boy/Rider, Admin/Dispatcher, Super Admin, Auditor).
+DispatchLive — Remaining To-Do List (NEED2DO)
+=============================================
+Last updated: 2026-12-23
 
 ----------------------------------------------------------------
-ALREADY COMPLETED (VERIFIED)
+COMPLETED (LIVE & VERIFIED)
 ----------------------------------------------------------------
-[x] FastAPI async backend + SQLAlchemy 2 + 18-table schema + Alembic 0001 & 0002
-[x] Database-backed Auth: POST /register, POST /login (404 -> Register redirect),
-    GET /me, POST /logout, single-device binding, remote logout
-[x] RBAC (6 roles, deny-by-default), IDOR checks, cross-tenant checks, audit_logs
-    append-only triggers/revokes
-[x] Delivery state machine (409 on invalid jumps), PoD/COD checks, anomaly flag
-[x] Batched idempotent GPS ingestion, 50m geofence suggestion, stale GPS (>60s),
-    customer tracking cutoff on terminal status
-[x] AI/ML dispatch engine trained locally on 1M synthetic rows (hgb-dispatch-v2.0-1m,
-    621.9 KB, Score R^2=0.9819, ETA R^2=0.9942) + dispatch_decision_logs
-[x] Live Notifications & Rider SOS (always-visible SOS button, GPS capture, DB save,
-    audit log, live polling, Acknowledge & Mark-all-read drawers for all 3 roles)
-[x] Mobile-optimized React + TypeScript + Vite UI (PWA manifest, safe-area insets,
-    button/chip wrapping, LAN phone access) — builds with 0 errors
-[x] Backend pytest suite: 11/11 tests passing across 10 test files (on SQLite)
-[x] Local SQLite DB seeded (1 org, 6 roles, 10 riders, 10 vehicles, 30 orders)
-[x] Full handoff report saved in GIVE2CLAUDE.txt
+[x] Step 1: Hardened registration (public signup = customer only),
+    staff invite tokens (/auth/invites + /auth/register-invite),
+    rider applications + admin approval (/riders/apply + /approve),
+    SECRET_KEY prod startup check, npm audit = 0 vulnerabilities,
+    Postgres RLS CI job in GitHub Actions, Caddyfile, E2E proof test
+[x] Step 2: ENTIRE React UI wired to live FastAPI backend + WebSocket!
+    - Deleted mockData.ts and JS scoreRiderLocal
+    - Typed API client with 401 token refresh (web/src/api/client.ts)
+    - WebSocket /ws/live hook with reconnect/backoff (useLiveSocket.ts)
+    - IndexedDB offline GPS queue (offlineQueue.ts)
+    - Live CustomerApp (create order, live tracking, OTP, rating/tip,
+      rider application, privacy export, notifications)
+    - Live RiderApp (shift toggle, real GPS streaming + geofence hints,
+      photo/OTP/signature/COD proof, SOS, notifications)
+    - Live AdminApp (orders, Create Order modal, Customers tab, Manual &
+      AI Auto-Allot, AI Suggest/Approve, Staff Invites, Rider Apps
+      approve/reject, Dispatch Mode settings, Reports + CSV, enriched
+      Allocation Decision Log, Audit Log, Force Logout, SOS/Notifications)
+[x] Step 5: OR-Tools pickup-and-delivery batching module
+    (dispatch/ortools_solver.py, re-added ortools in requirements.txt for
+    Python <3.13 / Docker) + enriched dispatch_decision_logs + append-only
+    assignment_outcomes table (Alembic 0004_enriched_dispatch_logs.py)
 
 ----------------------------------------------------------------
-1. CONNECT REACT UI TO LIVE BACKEND (HIGH PRIORITY)
+ON HOLD (PER USER REQUEST — DO NEXT WHEN READY)
 ----------------------------------------------------------------
-[ ] Replace in-memory mockData.ts in web/ with live API + WebSocket calls:
-    - Customer Create Order -> POST /api/v1/orders
-    - Customer Live Tracking -> GET /api/v1/orders/{id}/tracking + WS /ws/live
-    - Customer Orders tabs & detail -> GET /api/v1/orders
-    - Rider Shift toggle -> POST /api/v1/riders/shift
-    - Rider Accept / Status / Failed -> POST /api/v1/orders/{id}/status
-    - Rider Proof of Delivery -> POST /api/v1/orders/{id}/proof (+ S3 upload URL)
-    - Rider GPS streaming -> browser Geolocation -> POST /api/v1/locations/batch
-    - Admin Manual Allotment -> POST /api/v1/orders/{id}/assign
-    - Admin AI Auto-Allot -> POST /api/v1/dispatch/auto-assign (replace JS scoreRiderLocal!)
-    - Admin AI Suggest & Approve -> POST /api/v1/dispatch/suggest & /approve
-    - Admin Dispatch Mode & Rules -> PATCH /api/v1/orgs/settings
-    - Admin Model Card -> GET /api/v1/dispatch/model-info
-    - Admin Allocation & Audit Log -> GET /api/v1/dispatch/logs & GET /api/v1/audit
-    - Admin Riders, Vehicles & Force Logout -> GET /riders, /vehicles, POST /auth/remote-logout/{id}
-    - Admin Reports & CSV export -> GET /api/v1/reports/summary & /export.csv
-    - Admin Create Order modal & Customers management tab
-    - Privacy Export / Delete -> GET /api/v1/privacy/export, DELETE /api/v1/privacy/me
-[ ] Add loading skeletons, error/retry states, and optimistic error toasts
-[ ] Persist rider offline queue in IndexedDB (currently visual toggle only)
-[ ] Add real signature capture pad & camera photo upload in Rider Active Delivery
-[ ] Add customer rating & tip backend endpoints + DB table
-[ ] Add geofence auto-suggestion prompt banner (ARRIVED_PICKUP / ARRIVED_DROP within 50m)
+[HOLD — STEP 3] Real road routing, geocoding & live traffic overlay
+    - Integrate TomTom / Mapbox / OpenRouteService (with OSRM + Open-Meteo fallback)
+    - 2-3 alternative routes (Fastest / Shortest / Avoid-traffic) + real GeoJSON polylines
+    - Live traffic congestion overlay (green/amber/red) + "Top 5 congested zones" hotspots
+    - Address autocomplete & draggable pins on the map
+    - Feed real traffic_factor & weather_factor into dispatch engine
+    - Smooth animated marker gliding between GPS pings
+
+[HOLD — STEP 4] Upgrade constraint schema & single shared eligibility function
+    - Package dimensions (length_cm, width_cm, height_cm) & cargo box fit check
+    - Bulky vehicle classes (tempo, tata_ace, mini_truck, van) for furniture/appliances
+    - closed_box / covered vehicle flags + hard rule for fragile/cake/liquid & rain
+    - Distinguish insulated_bag vs active refrigerated_van (-18C / 2-8C)
+    - range_km_full + hard constraint battery_range >= trip_km + 20% margin
+    - shift_started_at in DB + live remaining shift check
+    - Separate rating, completion_rate, cancellation_rate fields
+    - order.declared_value & priority_customer gating rules
+    - Per-vehicle-type cost table (base_fare, cost_per_km, cost_per_min)
+    - Road-class / narrow-lane zone restrictions (zones.max_vehicle_class)
+    - COD cash deposit / settlement endpoint + admin approval UI
+    - Single shared eligibility function across manual, suggest, and auto modes
+
+[HOLD — STEP 6] Deploy to one cloud server with HTTPS (Caddy)
+    - Provision 1 EC2/Lightsail box (2 vCPU / 2-4 GB RAM, ~$12-20/mo)
+    - Point a domain at it for Caddy auto-TLS (mandatory for mobile phone GPS!)
+    - Run docker-compose.single-ec2.yml with strong SECRET_KEY & non-demo passwords
+    - Configure nightly pg_dump to S3 + security group (only 80/443, SSH from your IP)
+    - Test across 2-3 real phones outside home Wi-Fi
 
 ----------------------------------------------------------------
-2. LIVE TRAFFIC MAP & IRL ROUTE SELECTOR (CORE REQUIREMENT)
+OTHER REMAINING PARTS (NOT DONE YET)
 ----------------------------------------------------------------
-[ ] Integrate real road-network routing (OSRM / OpenRouteService / GraphHopper /
-    Mapbox Directions / Google Directions) returning:
-    - Multiple alternative road routes (fastest, shortest, avoid traffic/tolls, eco)
-    - Real GeoJSON road polylines (replace straight lines in MapView.tsx)
-    - Real road distance & ETA (replace Haversine 25 km/h estimate in geo.py & engine.py)
-[ ] Add real-time traffic congestion layer (TomTom / HERE / Mapbox / Google Traffic)
-    showing green/amber/red roads & traffic hotspots ("where traffic is the most")
-[ ] Add live weather API integration (e.g. OpenWeather) feeding real weather_factor
-[ ] Add address geocoding & autocomplete (Nominatim / Photon / Mapbox) + draggable pins
-[ ] Smoothly animate/glide rider markers between GPS pings (~1s tween)
-[ ] Add Redis pub/sub subscriber loop in backend/app/ws.py so WebSocket fan-out works
-    across multiple API containers
-
-----------------------------------------------------------------
-3. 5-PILLAR RIDER & VEHICLE SELECTION UPGRADES (BACKEND + ML + UI)
-----------------------------------------------------------------
-Package Characteristics:
-[ ] Add length_cm, width_cm, height_cm dimensions to orders & vehicles tables
-[ ] Add bulky/furniture vehicle classes (tempo, tata_ace, mini_truck, van) to seed & rules
-[ ] Add closed_box / covered_cabin column to vehicles table & hard constraint blocking
-    open-bag bikes from fragile/cake/liquid orders
-[ ] Distinguish insulated_bag (chilled) vs active refrigerated_van (temp ranges -18C / 2-8C)
-
-Location & Route Factors:
-[ ] Replace Haversine dist_to_pickup_km with real road-network distance/time matrix
-[ ] Add pickup prep/wait time estimates
-[ ] Add road-class / lane-width / narrow-lane accessibility weighting (2W vs 4W)
-[ ] Restore/implement true multi-stop order batching & VRP optimization (OR-Tools)
-
-Time & Urgency:
-[ ] Enforce hard policy mapping 10-30 min hyperlocal windows to 2-wheelers and
-    standard e-commerce to multi-stop milk-run vans
-[ ] Add weather_sensitive column on orders + hard rule prioritizing covered vehicles in rain
-[ ] Add dynamic surge/incentive zones & real demand heatmap on Rider/Admin maps
-
-Delivery Partner Factors:
-[ ] Add rider self-service vehicle registration UI
-[ ] Track shift_started_at in DB + convert battery_pct to estimated range_km
-[ ] Enforce hard constraint range_km >= trip_distance_km (+ return margin)
-[ ] Split trust_score into separate live-computed rating, completion_rate, cancellation_rate
-[ ] Add order.declared_value & is_priority_customer gating rules
-
-Cost & Compliance:
-[ ] Add per-vehicle-type cost_per_km & base_fare table in DB
-[ ] Minimize cost explicitly (prefer smallest/EV capable vehicle over vans/trucks)
-[ ] Add COD cash deposit / settlement endpoint + admin approval UI to reset current_cod
-[ ] Add automated real-time COD cap alert triggers in backend
-[ ] Log full decision snapshot: winning rider + vehicle + route + traffic/weather +
-    cost breakdown + every skipped rider/vehicle reason
-
-----------------------------------------------------------------
-4. AI/ML MODEL REAL-WORLD UPGRADE
-----------------------------------------------------------------
-[ ] Replace synthetic training data in dispatch/train_model.py with real exported
-    completed deliveries (orders + status_events + dispatch_decision_logs + actual ETA)
-[ ] Retrain periodically (local or AWS Batch/EC2 Spot) & store versioned artifacts in S3
-[ ] Add model drift tracking (predicted ETA vs actual delivery time)
-[ ] Optional later: explore contextual bandits / RL after real reward logs & simulator exist
-
-----------------------------------------------------------------
-5. SECURITY, HARDENING & CLEANUP
-----------------------------------------------------------------
-[ ] Set allow_admin_self_register=False in production; rotate SECRET_KEY via Secrets Manager
-[ ] Implement real AWS Cognito JWKS RS256 verification when cognito_enabled=True
-[ ] Upgrade rate limiter from in-memory dict to distributed Redis rate limiter
-[ ] Wire real S3 pre-signed URLs (test against LocalStack & AWS S3)
-[ ] Wire real notifications: FCM push, AWS SNS SMS, AWS SES email
-[ ] Wire OpenTelemetry tracing exporter in backend/app/main.py
-[ ] Add API key authentication middleware if using api_keys table
-[ ] Make RBAC matrix editing real in AdminApp (or keep intentionally read-only with tooltip)
-[ ] Add before/after JSON diff viewer in Audit Log modal for all mutations
-[ ] Fix npm audit advisories in web/ (4 vulnerabilities; upgrade Recharts v2 -> v3)
-[ ] Code-split web/ Vite bundle (currently 826.81 kB) using React.lazy / manualChunks
-[ ] Add Playwright E2E tests against live backend + UI
-[ ] Add accessibility check (keyboard shortcuts '/' and 'g o', 200% zoom, contrast)
-[ ] Fix shell PATH so node/npm work directly without setting $env:Path
-
-----------------------------------------------------------------
-6. INFRASTRUCTURE, DOCKER, CI/CD & CLOUD DEPLOYMENT
-----------------------------------------------------------------
-[ ] Install Docker Desktop (or build on EC2) and verify docker compose up --build
-[ ] Verify PostgreSQL + PostGIS migrations (alembic upgrade head for 0001 & 0002)
-[ ] Verify Postgres Row-Level Security (RLS) & append-only audit_logs on real Postgres
-[ ] Run k6 load test (loadtest/k6_location_pings.js): 500 riders @ 5s, p95 < 300 ms
-[ ] Run security scans: Bandit, pip-audit, npm audit, Trivy container scan
-[ ] Re-add web build/audit/push jobs in .github/workflows/ci-cd.yml
-[ ] Fix Terraform gaps in infra/terraform/:
-    - Replace REPLACE_WITH_ECR_* image placeholders in envs/{dev,prod}/main.tf
-    - Add missing dispatch ECS service in modules/compute
-    - Add ALB HTTPS listener + ACM certificate (required for mobile GPS!)
-    - Add Secrets Manager IAM permissions to ECS task execution role
-    - Add S3 + CloudFront (or ECS) hosting for web/
-    - Add remote state backend (S3 + DynamoDB), Route53 DNS, and outputs
-    - Run terraform validate, plan, apply on dev first
-[ ] Compare cheapest hosting option for project demo:
-    - Single EC2/Lightsail + docker-compose.single-ec2.yml + Caddy HTTPS (~$12-15/mo)
-    - vs AWS ECS Fargate + RDS + ElastiCache + WAF (~$122/mo dev, ~$505/mo prod)
-
-----------------------------------------------------------------
-7. LEGAL & PRIVACY BEFORE REAL USERS
-----------------------------------------------------------------
-[ ] Add real Privacy Policy & explicit rider GPS consent screen
-[ ] Schedule daily EventBridge/cron call to POST /api/v1/privacy/retention/purge
-[ ] Verify customer PII export/erasure endpoints & rider device binding on real phones
+[ ] Confirm GitHub Actions `postgres-rls-test` job passes on real PostGIS
+[ ] Real S3 photo PUT upload in RiderApp (currently calls upload-url endpoint to get
+    s3_key; needs actual fetch(upload_url, {method: "PUT", body: photoFile}) when
+    real S3/LocalStack is configured)
+[ ] Real FCM push / AWS SNS SMS / AWS SES email providers (currently simulated in DB)
+[ ] Real AWS Cognito JWKS RS256 verification (if migrating off local JWT)
+[ ] Redis pub/sub subscriber loop in ws.py (only needed if scaling >1 API container)
+[ ] Distributed Redis rate limiter (only needed if scaling >1 API container)
+[ ] OpenTelemetry tracing exporter in backend/app/main.py
+[ ] Replace synthetic hgb-dispatch-v2.0-1m training data with real assignment_outcomes
+    (time-split eval: ETA vs routing API baseline + constant-speed; acceptance AUC/Brier)
+[ ] Shadow mode comparison (greedy vs OR-Tools vs OR-Tools + ML)
+[ ] Playwright browser E2E tests against live backend + UI
+[ ] Code-split Vite JS bundle (currently >500 kB) using React.lazy / manualChunks
+[ ] k6 load test against deployed cloud server (500 riders @ 5s, p95 < 300ms)
+[ ] Complete Terraform modules (only needed if moving from 1 EC2 box to ECS+RDS+WAF):
+    - Replace REPLACE_WITH_ECR_* placeholders, add dispatch ECS service,
+      ALB HTTPS + ACM cert, Secrets Manager IAM perms, S3+CloudFront for web
+[ ] Privacy Policy page & explicit rider GPS consent screen before real users
+[ ] Daily cron/EventBridge job calling POST /api/v1/privacy/retention/purge

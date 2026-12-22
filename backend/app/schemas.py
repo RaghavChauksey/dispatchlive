@@ -196,13 +196,29 @@ class DispatchSuggestRequest(BaseModel):
     auto_apply: bool = False
 
 
+class OrderRatingRequest(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    tip: float = Field(ge=0, le=5000, default=0.0)
+    feedback: str | None = Field(default=None, max_length=500)
+
+
 class DispatchApproveItem(BaseModel):
     order_id: str
     rider_id: str
+    chosen_vehicle_type: str | None = None
     reason: str | None = None
+    override_reason: str | None = None
+    solver_used: str | None = None
     model_version: str | None = None
     predicted_score: float | None = None
     predicted_eta_min: int | None = None
+    confidence: float | None = None
+    route_id: str | None = None
+    route_summary: dict[str, Any] | None = None
+    traffic_snapshot: dict[str, Any] | None = None
+    weather_snapshot: dict[str, Any] | None = None
+    cost_breakdown: dict[str, Any] | None = None
+    safety_gates_fired: list[str] | None = None
     feature_snapshot: dict[str, Any] | None = None
     rejected_riders: list[dict[str, Any]] | None = None
 
