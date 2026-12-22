@@ -1,0 +1,10 @@
+{
+  "name": "DispatchLive",
+  "short_name": "DispatchLive",
+  "description": "Live multi-role delivery dispatch platform for Customers, Riders, and Admins.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0a0e1a",
+  "theme_color": "#3f51f5",
+  "orientation": "portrait-primary"
+}
