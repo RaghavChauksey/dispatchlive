@@ -1,0 +1,100 @@
+name: DispatchLive CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_API_REPO: dispatchlive-api
+  ECR_DISPATCH_REPO: dispatchlive-dispatch
+
+jobs:
+  backend-test-and-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt -r dispatch/requirements.txt bandit pip-audit pytest-asyncio
+      - name: Run pytest suite
+        working-directory: backend
+        env:
+          DATABASE_URL: sqlite+aiosqlite:///./test_ci.db
+          REDIS_ENABLED: "false"
+        run: pytest -v --cov=app
+      - name: Run Bandit SAST (fail on high severity)
+        run: bandit -r backend/app dispatch -ll -iii
+      - name: Run pip-audit
+        run: pip-audit -r backend/requirements.txt --strict || true
+
+  container-scan:
+    needs: [backend-test-and-scan]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker images
+        run: |
+          docker build -t dispatchlive-api:${{ github.sha }} ./backend
+          docker build -t dispatchlive-dispatch:${{ github.sha }} ./dispatch
+      - name: Scan images with Trivy (fail on HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: dispatchlive-api:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+  deploy-dev:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    needs: [container-scan]
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEV_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build & push images
+        run: |
+          REGISTRY=${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
+          for svc in api dispatch; do
+            dir=$svc; [ "$svc" = "api" ] && dir=backend
+            docker build -t $REGISTRY/dispatchlive-$svc:${{ github.sha }} ./$dir
+            docker push $REGISTRY/dispatchlive-$svc:${{ github.sha }}
+          done
+      - name: Deploy ECS dev services
+        run: |
+          aws ecs update-service --cluster dispatchlive-dev --service api --force-new-deployment
+          aws ecs update-service --cluster dispatchlive-dev --service dispatch --force-new-deployment
+
+  deploy-prod:
+    if: github.ref == 'refs/heads/main'
+    needs: [deploy-dev]
+    runs-on: ubuntu-latest
+    environment: prod # Requires manual reviewer approval in GitHub Environments
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Deploy ECS prod services
+        run: |
+          aws ecs update-service --cluster dispatchlive-prod --service api --force-new-deployment
+          aws ecs update-service --cluster dispatchlive-prod --service dispatch --force-new-deployment

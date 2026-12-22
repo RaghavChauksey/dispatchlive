@@ -1,0 +1,69 @@
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+from engine import get_model_info, solve_dispatch
+
+app = FastAPI(title="DispatchLive AI/ML Dispatch Engine", version="2.0.0")
+
+
+class DispatchOrder(BaseModel):
+    id: str
+    pickup_lat: float
+    pickup_lng: float
+    drop_lat: float
+    drop_lng: float
+    weight_kg: float = 1.0
+    volume_m3: float = 0.01
+    fragile: bool = False
+    temp_control: bool = False
+    urgency: str = "normal"
+    cod_amount: float = 0.0
+
+
+class DispatchRider(BaseModel):
+    id: str
+    name: str = ""
+    vehicle_type: str = "ev_scooter"
+    lat: float
+    lng: float
+    on_shift: bool = True
+    capacity_kg: float = 50.0
+    capacity_vol: float = 1.0
+    cold_chain: bool = False
+    trust_score: float = 0.85
+    cod_cap: float = 10000.0
+    current_cod: float = 0.0
+    shift_hours_limit: float = 8.0
+    hours_used: float = 0.0
+    current_load_kg: float = 0.0
+    current_load_vol: float = 0.0
+    active_orders: int = 0
+    battery_pct: float = 85.0
+
+
+class SuggestRequest(BaseModel):
+    orders: list[DispatchOrder] = Field(default_factory=list)
+    riders: list[DispatchRider] = Field(default_factory=list)
+    traffic_factor: float = 1.0
+    weather_factor: float = 1.0
+
+
+@app.get("/healthz")
+def healthz() -> dict:
+    info = get_model_info()
+    return {"status": "ok", "model_loaded": info["loaded"], "model_version": info["version"]}
+
+
+@app.get("/model-info")
+def model_info() -> dict:
+    return get_model_info()
+
+
+@app.post("/suggest")
+def suggest(payload: SuggestRequest) -> dict:
+    return solve_dispatch(
+        orders=[o.model_dump() for o in payload.orders],
+        riders=[r.model_dump() for r in payload.riders],
+        traffic_factor=payload.traffic_factor,
+        weather_factor=payload.weather_factor,
+    )

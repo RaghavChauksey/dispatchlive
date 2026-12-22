@@ -1,0 +1,33 @@
+{
+  "version": "hgb-dispatch-v2.0-1m",
+  "learning_paradigm": "Supervised Learning (not Reinforcement Learning)",
+  "algorithm": "scikit-learn HistGradientBoostingRegressor (dual: suitability score + ETA)",
+  "training_strategy": "Trained locally on 1M synthetic rows ($0 SageMaker cost); deployed in-container on ECS Fargate",
+  "trained_at": "2026-12-22T13:57:06.027619+00:00",
+  "training_seconds": 41.3,
+  "samples": 1000000,
+  "train_samples": 900000,
+  "test_samples": 100000,
+  "artifact_size_kb": 621.9,
+  "metrics": {
+    "score_mae": 1.823,
+    "score_r2": 0.9819,
+    "eta_mae_minutes": 2.121,
+    "eta_r2": 0.9942
+  },
+  "features": [
+    "dist_to_pickup_km",
+    "pickup_to_drop_km",
+    "traffic_factor",
+    "weather_factor",
+    "urgency_level",
+    "is_fragile",
+    "needs_cold_chain",
+    "rider_trust_score",
+    "rider_active_load",
+    "cod_utilization",
+    "battery_or_fuel_pct",
+    "shift_remaining_pct",
+    "vehicle_type_match"
+  ]
+}
