@@ -10,9 +10,10 @@ env:
   AWS_REGION: ap-south-1
   ECR_API_REPO: dispatchlive-api
   ECR_DISPATCH_REPO: dispatchlive-dispatch
+  ECR_WEB_REPO: dispatchlive-web
 
 jobs:
-  backend-test-and-scan:
+  backend-sqlite-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,8 +22,8 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: |
-          pip install -r backend/requirements.txt -r dispatch/requirements.txt bandit pip-audit pytest-asyncio
-      - name: Run pytest suite
+          pip install -r backend/requirements.txt -r dispatch/requirements.txt bandit pip-audit
+      - name: Run pytest suite (SQLite)
         working-directory: backend
         env:
           DATABASE_URL: sqlite+aiosqlite:///./test_ci.db
@@ -33,8 +34,76 @@ jobs:
       - name: Run pip-audit
         run: pip-audit -r backend/requirements.txt --strict || true
 
+  postgres-rls-test:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_PASSWORD: pw
+          POSTGRES_DB: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U postgres -d test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt -r dispatch/requirements.txt
+      - name: Run Alembic migrations as owner
+        working-directory: backend
+        env:
+          DATABASE_SYNC_URL: postgresql://postgres:pw@localhost:5432/test
+        run: alembic upgrade head
+      - name: Create non-superuser, non-owner app_user role for RLS enforcement
+        env:
+          PGPASSWORD: pw
+        run: |
+          psql -h localhost -U postgres -d test -c "
+            CREATE ROLE app_user LOGIN PASSWORD 'app_pw' NOSUPERUSER NOBYPASSRLS;
+            GRANT USAGE ON SCHEMA public TO app_user;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
+            REVOKE UPDATE, DELETE, TRUNCATE ON audit_logs FROM app_user;
+            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_user;
+          "
+      - name: Verify Postgres Row-Level Security (no-org = 0 rows, org A cannot read org B)
+        working-directory: backend
+        env:
+          APP_DB_URL: postgresql://app_user:app_pw@localhost:5432/test
+          ADMIN_DB_URL: postgresql://postgres:pw@localhost:5432/test
+        run: pytest -v tests/test_postgres_rls.py
+
+  web-build-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install & build web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Run npm audit (fail on critical/high prod issues)
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high
+
   container-scan:
-    needs: [backend-test-and-scan]
+    needs: [backend-sqlite-test, postgres-rls-test, web-build-and-audit]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,6 +111,7 @@ jobs:
         run: |
           docker build -t dispatchlive-api:${{ github.sha }} ./backend
           docker build -t dispatchlive-dispatch:${{ github.sha }} ./dispatch
+          docker build -t dispatchlive-web:${{ github.sha }} ./web
       - name: Scan images with Trivy (fail on HIGH/CRITICAL)
         uses: aquasecurity/trivy-action@0.28.0
         with:
@@ -69,7 +139,7 @@ jobs:
       - name: Build & push images
         run: |
           REGISTRY=${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
-          for svc in api dispatch; do
+          for svc in api dispatch web; do
             dir=$svc; [ "$svc" = "api" ] && dir=backend
             docker build -t $REGISTRY/dispatchlive-$svc:${{ github.sha }} ./$dir
             docker push $REGISTRY/dispatchlive-$svc:${{ github.sha }}
@@ -83,7 +153,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs: [deploy-dev]
     runs-on: ubuntu-latest
-    environment: prod # Requires manual reviewer approval in GitHub Environments
+    environment: prod
     permissions:
       id-token: write
       contents: read

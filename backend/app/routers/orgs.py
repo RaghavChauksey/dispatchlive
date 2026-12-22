@@ -1,12 +1,14 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthUser, get_current_user, get_user_roles
 from app.db import get_db
-from app.models import Organisation, Rider, Role, User, UserRole, Vehicle
+from app.models import Organisation, Rider, RiderApplication, Role, User, UserRole, Vehicle
 from app.rbac import ROLES, assert_same_org, require_permission
-from app.schemas import OrgCreate, OrgSettingsUpdate, RiderShiftRequest, RoleChangeRequest, UserCreate, VehicleCreate
+from app.schemas import OrgCreate, OrgSettingsUpdate, RiderApplicationCreate, RiderShiftRequest, RoleChangeRequest, UserCreate, VehicleCreate
 from app.security import encrypt_pii, hash_password, mask_phone, decrypt_pii
 from app.services.audit import write_audit_log
 
@@ -362,3 +364,168 @@ async def toggle_shift(
     )
     await db.commit()
     return {"rider_id": rider.id, "on_shift": rider.on_shift, "status": rider.status, "location_sharing": rider.on_shift}
+
+
+@router.post("/riders/apply", status_code=201)
+async def apply_as_rider(
+    payload: RiderApplicationCreate,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Customer submits a rider application; admin approves before rider role/rows are created."""
+    if user.role == "rider":
+        raise HTTPException(status_code=409, detail="Already registered as a rider")
+    existing = (
+        await db.execute(
+            select(RiderApplication).where(RiderApplication.user_id == user.id, RiderApplication.status == "pending")
+        )
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=409, detail="You already have a pending rider application")
+
+    app_row = RiderApplication(
+        org_id=user.org_id,
+        user_id=user.id,
+        vehicle_type=payload.vehicle_type,
+        plate_number=payload.plate_number,
+        capacity_kg=payload.capacity_kg,
+        capacity_vol=payload.capacity_vol,
+        cold_chain=payload.cold_chain,
+        license_number=payload.license_number,
+        status="pending",
+    )
+    db.add(app_row)
+    await db.flush()
+    await write_audit_log(
+        db,
+        org_id=user.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="rider.apply",
+        resource_type="rider_application",
+        resource_id=app_row.id,
+        after_state={"vehicle_type": app_row.vehicle_type, "plate_number": app_row.plate_number},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {"id": app_row.id, "status": app_row.status, "vehicle_type": app_row.vehicle_type, "plate_number": app_row.plate_number}
+
+
+@router.get("/riders/applications")
+async def list_rider_applications(user: AuthUser = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    require_permission(user.role, "users:manage")
+    stmt = select(RiderApplication)
+    if user.role != "super_admin":
+        stmt = stmt.where(RiderApplication.org_id == user.org_id)
+    rows = (await db.execute(stmt.order_by(RiderApplication.created_at.desc()))).scalars().all()
+    return [
+        {
+            "id": a.id,
+            "user_id": a.user_id,
+            "vehicle_type": a.vehicle_type,
+            "plate_number": a.plate_number,
+            "capacity_kg": a.capacity_kg,
+            "cold_chain": a.cold_chain,
+            "status": a.status,
+            "created_at": a.created_at.isoformat(),
+        }
+        for a in rows
+    ]
+
+
+@router.post("/riders/applications/{app_id}/approve")
+async def approve_rider_application(
+    app_id: str,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    require_permission(user.role, "users:manage")
+    app_row = (await db.execute(select(RiderApplication).where(RiderApplication.id == app_id))).scalar_one_or_none()
+    if not app_row:
+        raise HTTPException(status_code=404, detail="Application not found")
+    assert_same_org(user.role, user.org_id, app_row.org_id)
+    if app_row.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Application is already {app_row.status}")
+
+    # Assign rider role (replaces customer role so primary role resolves cleanly to rider)
+    old_roles = (await db.execute(select(UserRole).where(UserRole.user_id == app_row.user_id))).scalars().all()
+    for ur in old_roles:
+        await db.delete(ur)
+    rider_role = (await db.execute(select(Role).where(Role.org_id == app_row.org_id, Role.name == "rider"))).scalar_one_or_none()
+    if not rider_role:
+        rider_role = Role(org_id=app_row.org_id, name="rider")
+        db.add(rider_role)
+        await db.flush()
+    db.add(UserRole(org_id=app_row.org_id, user_id=app_row.user_id, role_id=rider_role.id))
+
+    vehicle = Vehicle(
+        org_id=app_row.org_id,
+        plate_number=app_row.plate_number,
+        vehicle_type=app_row.vehicle_type,
+        capacity_kg=app_row.capacity_kg,
+        capacity_vol=app_row.capacity_vol,
+        cold_chain=app_row.cold_chain,
+    )
+    db.add(vehicle)
+    await db.flush()
+
+    rider = Rider(
+        org_id=app_row.org_id,
+        user_id=app_row.user_id,
+        vehicle_id=vehicle.id,
+        on_shift=False,
+        status="offline",
+        last_lat=12.9716,
+        last_lng=77.5946,
+    )
+    db.add(rider)
+    app_row.status = "approved"
+    app_row.reviewed_by = user.id
+    app_row.reviewed_at = datetime.now(timezone.utc)
+    await db.flush()
+
+    await write_audit_log(
+        db,
+        org_id=app_row.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="rider.application.approve",
+        resource_type="rider_application",
+        resource_id=app_row.id,
+        after_state={"rider_id": rider.id, "vehicle_id": vehicle.id, "status": "approved"},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {"status": "approved", "rider_id": rider.id, "vehicle_id": vehicle.id}
+
+
+@router.post("/riders/applications/{app_id}/reject")
+async def reject_rider_application(
+    app_id: str,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    require_permission(user.role, "users:manage")
+    app_row = (await db.execute(select(RiderApplication).where(RiderApplication.id == app_id))).scalar_one_or_none()
+    if not app_row:
+        raise HTTPException(status_code=404, detail="Application not found")
+    assert_same_org(user.role, user.org_id, app_row.org_id)
+    app_row.status = "rejected"
+    app_row.reviewed_by = user.id
+    app_row.reviewed_at = datetime.now(timezone.utc)
+    await write_audit_log(
+        db,
+        org_id=app_row.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="rider.application.reject",
+        resource_type="rider_application",
+        resource_id=app_row.id,
+        after_state={"status": "rejected"},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {"status": "rejected", "id": app_row.id}

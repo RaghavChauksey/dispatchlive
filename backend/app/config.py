@@ -2,12 +2,20 @@ from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+KNOWN_DEFAULT_SECRETS = {
+    "dev-secret-key-change-in-production-32bytes",
+    "change-me-in-production-use-secrets-manager",
+    "secret",
+    "changeme",
+    "",
+}
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_env: str = "dev"
     debug: bool = False
-    allow_admin_self_register: bool = True  # Set false in production
     secret_key: str = "dev-secret-key-change-in-production-32bytes"
     jwt_algorithm: str = "HS256"
     jwt_issuer: str = "https://dispatchlive.local/mock-cognito"
@@ -46,6 +54,14 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    def validate_production_secrets(self) -> None:
+        if self.app_env.lower() in ("prod", "production"):
+            key = (self.secret_key or "").strip()
+            if key in KNOWN_DEFAULT_SECRETS or "change-me" in key.lower() or "dev-secret" in key.lower():
+                raise RuntimeError("Refusing to start in production with a default or placeholder SECRET_KEY.")
+            if len(key) < 32:
+                raise RuntimeError("Refusing to start in production: SECRET_KEY must be at least 32 characters.")
 
 
 @lru_cache

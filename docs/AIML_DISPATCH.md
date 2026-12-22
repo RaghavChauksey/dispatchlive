@@ -1,35 +1,37 @@
-# DispatchLive AI/ML Dispatch Strategy: Local Training vs AWS SageMaker
+# DispatchLive AI/ML Dispatch Strategy & Honest Evaluation Protocol
 
-## Decision
-**Train locally on your device** (`dispatch/train_model.py`) and **deploy the serialized model artifact inside the existing ECS Fargate `dispatch` container** (no dedicated SageMaker endpoint).
+> **IMPORTANT**: Current metrics on `hgb-dispatch-v2.0-1m` (`R² = 0.9819`, `MAE = 1.823`, ETA `MAE = 2.121 min`) were measured on **synthetic data** generated from our own formulas plus noise. They confirm the **training/serving pipeline works end-to-end**, **NOT real-world delivery accuracy**. Never report synthetic test metrics as real-world accuracy.
 
-## Why This Is Cheaper & Better
+## Deployment Strategy (Local Train + In-Container Serve)
+- **Train locally on CPU** (`dispatch/train_model.py`, `$0` SageMaker training bill).
+- **Serve inside the existing `dispatch` container** on ECS/EC2 (`$0` extra SageMaker endpoint bill, `< 5 ms` inference).
+- When real outcomes accumulate, export real deliveries and retrain the exact same pipeline.
 
-| Approach | Training Cost | Monthly Hosting Cost | Latency | Maintenance |
-|---|---|---|---|---|
-| **Local train + ECS in-container (Selected)** | **$0** (runs in ~3 s on laptop CPU) | **$0 extra** (runs inside existing `dispatch` container) | **< 5 ms** in-process | Simple joblib artifact, versioned in Git/S3 |
-| AWS SageMaker Training + Real-time Endpoint | ~$0.50–$5 / run | **~$50–$120 / mo** (`ml.m5.large` / `ml.t2.medium`) | ~25–80 ms network hop | IAM, endpoint monitoring, drift jobs |
-| SageMaker Serverless Inference | ~$0.50–$5 / run | ~$5–$25 / mo | Cold starts 2–6 s | Extra deployment pipeline |
+## Why OR-Tools Should Be the Core Optimizer (Next Phase)
+- Current engine (`dispatch/engine.py`) is **greedy**: it picks one order at a time and assigns the highest-scored rider. It cannot jointly optimize multiple nearby orders heading the same way (`pickup 1 -> pickup 2 -> drop 2 -> drop 1`).
+- Target architecture: **OR-Tools Pickup-and-Delivery VRP** enforces all hard constraints (capacity, dimensions, cold-chain, closed box, COD cap, shift, deadlines) and minimizes total cost.
+- **ML's proper role**: supply predicted travel times, acceptance probability, and lateness risk to the solver — never bypass hard feasibility rules.
 
-> When order volume grows to millions of events per month with real historical labels, keep the exact same `dispatch/train_model.py` script and move training to a scheduled AWS Batch/EC2 Spot job that uploads `rider_ranker.joblib` to S3. The `dispatch` service downloads it on startup with zero architecture changes.
-
-## Model Architecture
-- **Learning Paradigm**: **Supervised Learning** (NOT Reinforcement Learning).
-- **Algorithm**: Dual `scikit-learn` `HistGradientBoostingRegressor` trained on **1,000,000 synthetic `(order, rider)` rows** (`900,000` train / `100,000` test, **41.3 s**, **621.9 KB** artifact).
-  1. **Suitability Score (0–100)**: `R² = 0.9819`, `MAE = 1.823`.
-  2. **ETA Regressor (minutes)**: `R² = 0.9942`, `MAE = 2.121 min`.
-- **Safety Guardrails**: Hard business constraints (on-shift, cold-chain, weight/volume capacity, COD cap, fragile trust >= 0.75, shift limit) are enforced **deterministically before ML scoring**, so the model can never break operational rules.
+## Real-World Evaluation Protocol (Mandatory Before Promoting a Model)
+1. **Time-based split only**: train on older orders, evaluate on newer unseen orders (never random split).
+2. **ETA model metrics**:
+   - Report **MAE**, **P90 absolute error**, and **bias** (mean signed error).
+   - Compare against two non-ML baselines: (a) **routing API ETA** and (b) **constant-speed straight-line ETA**.
+   - **Ship gate**: if the ML model does not beat the routing API ETA on holdout orders, do not ship it.
+3. **Acceptance model metrics**:
+   - **AUC**, **Brier score**, **calibration plot** (verify "80% likely" accepts ~80% of the time), and **top-1 hit rate** ("did the top-ranked rider accept?").
+4. **System metrics (matter most)**:
+   - On-time %, average delivery time, pickup wait time
+   - Cost per delivery, km per delivery, orders per rider-hour
+   - Reassign rate, admin override rate, fallback rate
+   - **Constraint violations (must always be 0)**
+5. **Strategy replay & shadow mode**:
+   - Replay the same logged/simulated order stream through **greedy**, **OR-Tools**, and **OR-Tools + ML**.
+   - Run new models in **shadow mode** (logging predictions without deciding) before promoting them.
 
 ## Modes Available to Admins
-1. **Manual Allotment** — Admin/dispatcher clicks any eligible rider on an order and assigns manually.
-2. **AI/ML Suggest (Human-in-the-loop)** — Model ranks candidates with explainable "why" reasons and a "why not others?" list of rejected riders; admin approves or edits.
-3. **AI/ML Auto-Allot** — One-click (or automatic org policy `dispatch_mode = "ai_auto"`) allotment that picks the top ML-scored rider for every pending order.
+1. **Manual Allotment** — Admin/dispatcher picks any eligible rider and assigns manually.
+2. **AI/ML Suggest (Human-in-the-loop)** — Model ranks candidates with explainable reasons and a "why not others?" list of rejected riders.
+3. **AI/ML Auto-Allot** — One-click (or `dispatch_mode = "ai_auto"`) allotment that assigns pending orders and logs every decision.
 
-## Audit & Allocation Log
-Every allocation across all three modes writes an immutable record to `dispatch_decision_logs` **and** `audit_logs`:
-- Mode (`manual` | `ai_auto` | `ai_suggested_approved`)
-- Model version (`hgb-dispatch-v2.0-1m`)
-- Predicted suitability score & predicted ETA
-- Ranked alternatives and rejected riders with exact reasons
-- Feature snapshot used for the decision
-- Actor (`admin`/`dispatcher` or `ai-engine`) and timestamp
+Every mode writes to `dispatch_decision_logs` and immutable `audit_logs`.

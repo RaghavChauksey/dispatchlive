@@ -1,5 +1,5 @@
 import { FormEvent, useState } from "react";
-import { ArrowRight, Eye, EyeOff, Moon, ShieldCheck, Sun, Truck, User, UserPlus } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, Moon, Sun, UserPlus } from "lucide-react";
 
 export interface AuthUserSession {
   id: string;
@@ -17,7 +17,7 @@ interface Props {
   onAuthenticated: (user: AuthUserSession, accessToken: string, refreshToken: string) => void;
 }
 
-type RegisterRole = "customer" | "rider" | "admin";
+type RegisterRole = "customer";
 
 function getDeviceUid(): string {
   const key = "dl_device_uid";
@@ -30,12 +30,12 @@ function getDeviceUid(): string {
 }
 
 export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
-  const [mode, setMode] = useState<"login" | "register">("login");
+  const [mode, setMode] = useState<"login" | "register" | "invite">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
   const [phone, setPhone] = useState("");
-  const [role, setRole] = useState<RegisterRole>("customer");
+  const [inviteToken, setInviteToken] = useState("");
   const [showPw, setShowPw] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,7 +98,6 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
           full_name: fullName.trim(),
           phone: phone.trim() || null,
           password,
-          role,
           device_uid: getDeviceUid(),
           platform: /Mobi|Android|iPhone/i.test(navigator.userAgent) ? "mobile-web" : "web",
         }),
@@ -125,11 +124,43 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
     }
   }
 
-  const roleCards: { id: RegisterRole; title: string; subtitle: string; icon: React.ReactNode }[] = [
-    { id: "customer", title: "Customer", subtitle: "Book & track packages", icon: <User size={18} /> },
-    { id: "rider", title: "Delivery Boy", subtitle: "Accept trips & deliver", icon: <Truck size={18} /> },
-    { id: "admin", title: "Admin", subtitle: "Dispatch & AI control", icon: <ShieldCheck size={18} /> },
-  ];
+  async function handleInviteRegister(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await fetch("/api/v1/auth/register-invite", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          invite_token: inviteToken.trim(),
+          full_name: fullName.trim(),
+          phone: phone.trim() || null,
+          password,
+          device_uid: getDeviceUid(),
+          platform: /Mobi|Android|iPhone/i.test(navigator.userAgent) ? "mobile-web" : "web",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(typeof data?.detail === "string" ? data.detail : "Invalid or expired invite code.");
+        return;
+      }
+      onAuthenticated(data.user, data.access_token, data.refresh_token);
+    } catch {
+      setError("Could not reach the backend server.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const _unusedRole: RegisterRole = "customer";
+  void _unusedRole;
 
   return (
     <div
@@ -178,8 +209,8 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            gap: 6,
+            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+            gap: 4,
             padding: 4,
             borderRadius: 12,
             background: "var(--surface-alt)",
@@ -189,7 +220,7 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
           <button
             type="button"
             className={mode === "login" ? "btn-primary" : "btn-ghost"}
-            style={{ minHeight: 40 }}
+            style={{ minHeight: 38, padding: "6px 4px", fontSize: 12 }}
             onClick={() => {
               setMode("login");
               setError(null);
@@ -201,14 +232,26 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
           <button
             type="button"
             className={mode === "register" ? "btn-primary" : "btn-ghost"}
-            style={{ minHeight: 40 }}
+            style={{ minHeight: 38, padding: "6px 4px", fontSize: 12 }}
             onClick={() => {
               setMode("register");
               setError(null);
               setNotice(null);
             }}
           >
-            <UserPlus size={15} /> Register
+            <UserPlus size={13} /> Sign Up
+          </button>
+          <button
+            type="button"
+            className={mode === "invite" ? "btn-primary" : "btn-ghost"}
+            style={{ minHeight: 38, padding: "6px 4px", fontSize: 12 }}
+            onClick={() => {
+              setMode("invite");
+              setError(null);
+              setNotice(null);
+            }}
+          >
+            Invite
           </button>
         </div>
 
@@ -316,40 +359,48 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
               </div>
             </div>
           </form>
+        ) : mode === "invite" ? (
+          <form onSubmit={handleInviteRegister} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div>
+              <h2 style={{ margin: "0 0 4px", fontSize: 22 }}>Staff invite signup</h2>
+              <p style={{ margin: 0, fontSize: 13, color: "var(--muted)" }}>
+                Enter the single-use invite token provided by your organisation admin.
+              </p>
+            </div>
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>Invite token</label>
+              <input
+                type="text"
+                required
+                value={inviteToken}
+                onChange={(e) => setInviteToken(e.target.value)}
+                placeholder="Paste invite token"
+                style={{ marginTop: 4 }}
+              />
+            </div>
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>Full name</label>
+              <input type="text" required value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder="e.g. Priya Sharma" style={{ marginTop: 4 }} />
+            </div>
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>Phone number</label>
+              <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="+91 98450 12345" style={{ marginTop: 4 }} />
+            </div>
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>Password (min 8 chars)</label>
+              <input type={showPw ? "text" : "password"} minLength={8} required value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Create a strong password" style={{ marginTop: 4 }} />
+            </div>
+            <button className="btn-primary" type="submit" disabled={loading} style={{ width: "100%", marginTop: 4, minHeight: 48 }}>
+              {loading ? "Activating invite..." : "Complete Staff Registration"}
+            </button>
+          </form>
         ) : (
           <form onSubmit={handleRegister} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div>
-              <h2 style={{ margin: "0 0 4px", fontSize: 22 }}>Create your account</h2>
+              <h2 style={{ margin: "0 0 4px", fontSize: 22 }}>Create customer account</h2>
               <p style={{ margin: 0, fontSize: 13, color: "var(--muted)" }}>
-                Choose your role — saved securely to the DispatchLive database.
+                Public signup creates a <strong>customer</strong> account. Want to deliver? Apply as a rider after signing in. Staff must use an admin <strong>Invite</strong> token.
               </p>
-            </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
-              {roleCards.map((rc) => {
-                const active = role === rc.id;
-                return (
-                  <button
-                    key={rc.id}
-                    type="button"
-                    onClick={() => setRole(rc.id)}
-                    style={{
-                      flexDirection: "column",
-                      padding: "10px 4px",
-                      minHeight: 72,
-                      width: "100%",
-                      borderColor: active ? "var(--primary)" : "var(--border)",
-                      background: active ? "var(--primary-soft)" : "var(--surface-alt)",
-                      color: active ? "var(--primary)" : "var(--text)",
-                      textAlign: "center",
-                      gap: 4,
-                    }}
-                  >
-                    {rc.icon}
-                    <span style={{ fontSize: 11, fontWeight: 700, lineHeight: 1.15 }}>{rc.title}</span>
-                  </button>
-                );
-              })}
             </div>
 
             <div>
@@ -405,7 +456,7 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
             </div>
 
             <button className="btn-teal" type="submit" disabled={loading} style={{ width: "100%", marginTop: 4, minHeight: 48 }}>
-              {loading ? "Saving account..." : `Register as ${role === "rider" ? "Delivery Boy" : role.charAt(0).toUpperCase() + role.slice(1)}`}
+              {loading ? "Saving account..." : "Create Customer Account"}
             </button>
           </form>
         )}

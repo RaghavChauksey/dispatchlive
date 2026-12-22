@@ -15,9 +15,34 @@ class RegisterRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
     password: str = Field(min_length=8, max_length=128)
     phone: str | None = None
-    role: str = Field(default="customer", pattern="^(customer|rider|admin|dispatcher)$")
+    # Accepted only so old clients don't 422, ALWAYS ignored server-side (always creates customer)
+    role: str | None = None
     device_uid: str | None = None
     platform: str = "web"
+
+
+class StaffInviteCreate(BaseModel):
+    email: str
+    role: str = Field(pattern="^(admin|dispatcher|auditor)$")
+    expires_hours: int = Field(default=48, ge=1, le=336)
+
+
+class InviteRegisterRequest(BaseModel):
+    invite_token: str = Field(min_length=16)
+    full_name: str = Field(min_length=2, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+    phone: str | None = None
+    device_uid: str | None = None
+    platform: str = "web"
+
+
+class RiderApplicationCreate(BaseModel):
+    vehicle_type: str = "ev_scooter"
+    plate_number: str = Field(min_length=3, max_length=50)
+    capacity_kg: float = Field(gt=0, default=30.0)
+    capacity_vol: float = Field(gt=0, default=0.4)
+    cold_chain: bool = False
+    license_number: str | None = None
 
 
 class RefreshRequest(BaseModel):
