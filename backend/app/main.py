@@ -13,7 +13,7 @@ from app.auth import decode_token, get_user_roles
 from app.config import get_settings
 from app.db import AsyncSessionLocal, get_db, init_db
 from app.models import Order, Rider, User
-from app.routers import audit, auth, dispatch, locations, notifications, orders, orgs, privacy, reports
+from app.routers import audit, auth, dispatch, locations, notifications, orders, orgs, privacy, reports, routing
 from app.security import rate_limiter
 from app.services.redis_store import location_cache
 from app.state_machine import ACTIVE_TRACKING_STATUSES
@@ -167,3 +167,4 @@ app.include_router(audit.router)
 app.include_router(reports.router)
 app.include_router(privacy.router)
 app.include_router(notifications.router)
+app.include_router(routing.router)

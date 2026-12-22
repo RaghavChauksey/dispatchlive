@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   Bell,
@@ -38,7 +38,7 @@ import {
   RiderRecord,
 } from "../data/types";
 import { AvatarWithPresenceDot, KpiTile, StatusChip } from "../ui/components";
-import { MapView } from "../ui/MapView";
+import { MapView, TrafficHotspot } from "../ui/MapView";
 
 interface Props {
   userName: string;
@@ -90,6 +90,31 @@ export function AdminApp({
   const [section, setSection] = useState<Section>("dashboard");
   const [collapsed, setCollapsed] = useState(false);
   const [search, setSearch] = useState("");
+  const [hotspots, setHotspots] = useState<TrafficHotspot[]>([]);
+  const [trafficTileUrl, setTrafficTileUrl] = useState<string | null>(null);
+  const [showHotspots, setShowHotspots] = useState(true);
+  const [liveTrafficRatio, setLiveTrafficRatio] = useState(1.0);
+  const [weather, setWeather] = useState<{ temperature_c: number | null; condition: string; weather_factor: number } | null>(null);
+
+  useEffect(() => {
+    const loadEnv = async () => {
+      try {
+        const [hs, wx] = await Promise.all([
+          apiFetch<{ hotspots: TrafficHotspot[]; traffic_tile_url: string | null; max_traffic_ratio: number }>("/api/v1/routing/traffic-hotspots"),
+          apiFetch<{ temperature_c: number | null; condition: string; weather_factor: number }>("/api/v1/routing/weather?lat=12.9716&lng=77.5946"),
+        ]);
+        setHotspots(hs.hotspots || []);
+        setTrafficTileUrl(hs.traffic_tile_url);
+        setLiveTrafficRatio(hs.max_traffic_ratio || 1.0);
+        setWeather(wx);
+      } catch {
+        // ignore transient routing API errors
+      }
+    };
+    loadEnv();
+    const t = setInterval(loadEnv, 30000);
+    return () => clearInterval(t);
+  }, []);
   const [drawerOrder, setDrawerOrder] = useState<OrderRecord | null>(null);
   const [manualReason, setManualReason] = useState("Manual allotment");
   const [notifOpen, setNotifOpen] = useState(false);
@@ -137,7 +162,14 @@ export function AdminApp({
     try {
       const res = await apiFetch<{ assigned_count: number; model_version: string; solver?: string; unassigned: unknown[] }>(
         "/api/v1/dispatch/auto-assign",
-        { method: "POST", body: JSON.stringify({ order_ids: orderIds }) }
+        {
+          method: "POST",
+          body: JSON.stringify({
+            order_ids: orderIds,
+            traffic_factor: liveTrafficRatio,
+            weather_factor: weather?.weather_factor || 1.0,
+          }),
+        }
       );
       onRefresh();
       onNotify(`AI Auto-Allot assigned ${res.assigned_count} order(s) using ${res.model_version} (${res.unassigned.length} unassigned).`);
@@ -150,7 +182,10 @@ export function AdminApp({
     try {
       const res = await apiFetch<DispatchSuggestResponse>("/api/v1/dispatch/suggest", {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          traffic_factor: liveTrafficRatio,
+          weather_factor: weather?.weather_factor || 1.0,
+        }),
       });
       setSuggestModal(res);
     } catch (e: any) {
@@ -367,9 +402,50 @@ export function AdminApp({
           )}
 
           {section === "map" && (
-            <div className="card">
-              <h3 style={{ marginTop: 0 }}>Live Fleet Positions (Real GPS + WebSocket)</h3>
-              <MapView riders={locations} orders={orders} height={520} />
+            <div className="grid-12">
+              <div className="card col-8">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                  <h3 style={{ margin: 0 }}>Live Fleet, Traffic &amp; Hotspots</h3>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <button className={showHotspots ? "btn-primary" : undefined} style={{ minHeight: 34, padding: "4px 10px", fontSize: 12 }} onClick={() => setShowHotspots((v) => !v)}>
+                      Traffic Overlay: {showHotspots ? "ON" : "OFF"}
+                    </button>
+                    {weather && (
+                      <span className="chip" style={{ background: "var(--primary-soft)", color: "var(--primary)", fontSize: 11 }}>
+                        {weather.temperature_c != null ? `${weather.temperature_c}°C • ` : ""}{weather.condition} ({weather.weather_factor}x)
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <MapView
+                  riders={locations}
+                  orders={orders}
+                  hotspots={hotspots}
+                  showHotspots={showHotspots}
+                  trafficTileUrl={trafficTileUrl}
+                  height={500}
+                />
+              </div>
+              <div className="card col-4">
+                <h3 style={{ marginTop: 0 }}>Top 5 Congested Zones</h3>
+                {hotspots.length === 0 ? (
+                  <div style={{ fontSize: 13, color: "var(--muted)" }}>No recent rider GPS samples yet — hotspots compute automatically from live rider speeds.</div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {hotspots.map((h) => (
+                      <div key={h.zone_id} className="card" style={{ padding: 10, borderColor: h.level === "severe" ? "var(--st-failed)" : h.level === "moderate" ? "var(--st-at-pickup)" : "var(--st-delivered)" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700, fontSize: 13 }}>
+                          <span>{h.label}</span>
+                          <span className="tabular">{h.traffic_ratio}x</span>
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                          Avg {h.avg_speed_kmh} km/h • {h.sample_count} pings • {h.level.toUpperCase()}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

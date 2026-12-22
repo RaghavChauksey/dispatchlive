@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     sns_enabled: bool = False
     ses_enabled: bool = False
 
+    # Routing & Traffic (optional TomTom API key; falls back to free OSRM + Open-Meteo + GPS hotspots)
+    tomtom_api_key: str = ""
+    osrm_base_url: str = "https://router.project-osrm.org"
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

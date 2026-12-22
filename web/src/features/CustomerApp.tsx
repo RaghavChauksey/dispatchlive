@@ -3,7 +3,7 @@ import { Bell, CheckCircle2, Copy, Home, LogOut, MapPin, Package, ShieldCheck, T
 import { apiFetch } from "../api/client";
 import { AppNotification, OrderRecord } from "../data/types";
 import { AvatarWithPresenceDot, EmptyState, OrderTimeline, RatingStars, SkeletonLoader, StatusChip } from "../ui/components";
-import { MapView } from "../ui/MapView";
+import { MapView, RouteOption } from "../ui/MapView";
 
 interface Props {
   userName: string;
@@ -65,6 +65,42 @@ export function CustomerApp({
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [createdInfo, setCreatedInfo] = useState<{ ref: string; otp?: string; id: string } | null>(null);
+  const [geoSuggestions, setGeoSuggestions] = useState<{ target: "pickup" | "drop"; items: { label: string; lat: number; lng: number }[] }>({ target: "drop", items: [] });
+  const [routes, setRoutes] = useState<RouteOption[]>([]);
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+  const [trafficLabel, setTrafficLabel] = useState<string>("");
+
+  async function searchGeocode(target: "pickup" | "drop", query: string) {
+    if (query.trim().length < 3) {
+      setGeoSuggestions({ target, items: [] });
+      return;
+    }
+    try {
+      const items = await apiFetch<{ label: string; lat: number; lng: number }[]>(`/api/v1/routing/geocode?q=${encodeURIComponent(query)}`);
+      setGeoSuggestions({ target, items });
+    } catch {
+      setGeoSuggestions({ target, items: [] });
+    }
+  }
+
+  async function loadRouteOptions() {
+    try {
+      const res = await apiFetch<{ traffic_label: string; routes: RouteOption[] }>("/api/v1/routing/routes", {
+        method: "POST",
+        body: JSON.stringify({
+          pickup_lat: Number(pickupLat),
+          pickup_lng: Number(pickupLng),
+          drop_lat: Number(dropLat),
+          drop_lng: Number(dropLng),
+        }),
+      });
+      setRoutes(res.routes);
+      setTrafficLabel(res.traffic_label);
+      setSelectedRouteId(res.routes[0]?.route_id || null);
+    } catch (e: any) {
+      onNotify(e.message || "Could not load routes");
+    }
+  }
 
   // Rating state
   const [rating, setRating] = useState(5);
@@ -274,16 +310,87 @@ export function CustomerApp({
             ) : (
               <>
                 <h3 style={{ margin: 0 }}>Create Delivery Order</h3>
-                <input value={pickupAddr} onChange={(e) => setPickupAddr(e.target.value)} placeholder="Pickup address" />
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <input value={pickupLat} onChange={(e) => setPickupLat(e.target.value)} placeholder="Pickup lat" />
-                  <input value={pickupLng} onChange={(e) => setPickupLng(e.target.value)} placeholder="Pickup lng" />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input value={pickupAddr} onChange={(e) => setPickupAddr(e.target.value)} placeholder="Pickup address" />
+                  <button style={{ flexShrink: 0, minHeight: 44 }} onClick={() => searchGeocode("pickup", pickupAddr)}>Find</button>
                 </div>
-                <input value={dropAddr} onChange={(e) => setDropAddr(e.target.value)} placeholder="Drop address" />
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <input value={dropLat} onChange={(e) => setDropLat(e.target.value)} placeholder="Drop lat" />
-                  <input value={dropLng} onChange={(e) => setDropLng(e.target.value)} placeholder="Drop lng" />
+                {geoSuggestions.target === "pickup" && geoSuggestions.items.length > 0 && (
+                  <div className="card" style={{ padding: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                    {geoSuggestions.items.map((g, i) => (
+                      <button
+                        key={i}
+                        className="btn-ghost"
+                        style={{ justifyContent: "flex-start", fontSize: 12, textAlign: "left" }}
+                        onClick={() => {
+                          setPickupAddr(g.label);
+                          setPickupLat(String(g.lat));
+                          setPickupLng(String(g.lng));
+                          setGeoSuggestions({ target: "pickup", items: [] });
+                        }}
+                      >
+                        {g.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input value={dropAddr} onChange={(e) => setDropAddr(e.target.value)} placeholder="Drop address" />
+                  <button style={{ flexShrink: 0, minHeight: 44 }} onClick={() => searchGeocode("drop", dropAddr)}>Find</button>
                 </div>
+                {geoSuggestions.target === "drop" && geoSuggestions.items.length > 0 && (
+                  <div className="card" style={{ padding: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                    {geoSuggestions.items.map((g, i) => (
+                      <button
+                        key={i}
+                        className="btn-ghost"
+                        style={{ justifyContent: "flex-start", fontSize: 12, textAlign: "left" }}
+                        onClick={() => {
+                          setDropAddr(g.label);
+                          setDropLat(String(g.lat));
+                          setDropLng(String(g.lng));
+                          setGeoSuggestions({ target: "drop", items: [] });
+                        }}
+                      >
+                        {g.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <button className="btn-primary" onClick={loadRouteOptions}>Preview Routes &amp; ETA</button>
+                {routes.length > 0 && (
+                  <>
+                    <MapView
+                      riders={[]}
+                      routes={routes}
+                      selectedRouteId={selectedRouteId}
+                      onSelectRoute={setSelectedRouteId}
+                      height={190}
+                    />
+                    <div className="chip" style={{ background: "var(--primary-soft)", color: "var(--primary)", fontSize: 11 }}>
+                      {trafficLabel}
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {routes.map((rt) => (
+                        <button
+                          key={rt.route_id}
+                          onClick={() => setSelectedRouteId(rt.route_id)}
+                          className="card"
+                          style={{
+                            justifyContent: "space-between",
+                            padding: 10,
+                            borderColor: selectedRouteId === rt.route_id ? "var(--primary)" : "var(--border)",
+                            background: selectedRouteId === rt.route_id ? "var(--primary-soft)" : "var(--surface)",
+                          }}
+                        >
+                          <span style={{ fontWeight: 700, fontSize: 13 }}>{rt.label}</span>
+                          <span className="tabular" style={{ fontSize: 12 }}>
+                            {rt.distance_km} km • ~{rt.eta_min} min
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
                 <input value={contact} onChange={(e) => setContact(e.target.value)} placeholder="Contact phone" />
                 <label style={{ fontSize: 12, color: "var(--muted)" }}>Weight: <strong className="tabular">{weight} kg</strong></label>
                 <input type="range" min={0.5} max={100} step={0.5} value={weight} onChange={(e) => setWeight(Number(e.target.value))} style={{ padding: 0, minHeight: 28 }} />
