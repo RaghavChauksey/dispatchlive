@@ -1,0 +1,206 @@
+DispatchLive — Complete Project Report & Changelog for Claude
+==============================================================
+Generated: 2026-12-23
+Repository: https://github.com/RaghavChauksey/dispatchlive (branch: main)
+Local Root: E:\delivery
+
+==============================================================
+1. EXECUTIVE SUMMARY
+==============================================================
+DispatchLive is a multi-tenant, multi-role live delivery dispatch platform
+(Customer, Delivery Boy/Rider, Admin/Dispatcher, Super Admin, Auditor).
+
+Stack:
+- Backend: FastAPI (Python 3.14 local / 3.12 Docker), SQLAlchemy 2 async,
+  Alembic (migrations 0001..0006), Pydantic v2, bcrypt, Fernet PII encryption,
+  PyJWT, WebSockets, Redis (with in-memory fallback), SQLite (dev) / PostgreSQL + PostGIS (prod/CI).
+- Dispatch & AI/ML Engine: Internal Python service (dispatch/) combining:
+  - Single shared eligibility module (dispatch/eligibility.py)
+  - OR-Tools pickup-and-delivery batching solver (dispatch/ortools_solver.py)
+  - Dual scikit-learn HistGradientBoostingRegressor (hgb-dispatch-v3.0-1m, 1M synthetic rows, 15 features)
+- Frontend: React 18 + TypeScript + Vite 8.4.5 + Leaflet + Recharts v3 + IndexedDB offline queue.
+  ALL mock data (mockData.ts) has been deleted. Every screen calls the live FastAPI backend + WebSocket.
+  npm audit = 0 vulnerabilities.
+- Infra: Docker Compose (full & single-EC2 Caddy HTTPS), Terraform skeletons (dev/prod),
+  GitHub Actions CI/CD (with real PostGIS + Redis RLS test job), k6 load test script.
+
+==============================================================
+2. CHRONOLOGICAL LOG OF EVERYTHING BUILT & CHANGED
+==============================================================
+Phase A — Initial Full Platform Build:
+- Built backend FastAPI skeleton, 18+ SQLAlchemy models, Alembic 0001_initial_schema.py
+  (PostGIS geometry columns + GIST indexes, daily partitioning on location_pings,
+  Row-Level Security by org_id, append-only audit_logs trigger + REVOKE).
+- Built RBAC (6 roles, deny-by-default), ownership checks, delivery state machine
+  (409 on invalid transitions, PoD + COD checks for DELIVERED, far-from-drop anomaly flag),
+  batched idempotent GPS ingest (rider_id + seq), 50m geofence suggestion, stale GPS (>60s),
+  customer tracking cutoff after terminal status, reports + CSV export, privacy export/delete/purge.
+- Built seed.py and gps_simulator.py.
+- Built initial React UI + deleted/rebuilt once when user briefly considered Flutter,
+  then finalized on React + TypeScript + Vite.
+
+Phase B — Security & Audit Hardening (Commit 83f2599, pushed):
+- Fixed registration hole: POST /api/v1/auth/register IGNORES any client-sent role and
+  ALWAYS creates a customer.
+- Added StaffInvite table + Alembic 0003_auth_invites_rider_apps.py:
+  - POST /api/v1/auth/invites (random token stored SHA-256 hashed, expiry, role, org)
+  - POST /api/v1/auth/register-invite (single-use redemption)
+- Added RiderApplication table + endpoints:
+  - POST /api/v1/riders/apply, GET /api/v1/riders/applications, /approve, /reject
+  (approval assigns rider role and creates Vehicle + Rider rows).
+- Added SECRET_KEY startup check: refuses to boot in prod if key is default/placeholder or < 32 chars.
+  Verified git history contained no real leaked secret.
+- Cleared npm audit from 4 vulnerabilities (1 critical, 1 high, 2 moderate) -> 0 vulnerabilities
+  (removed unused react-router-dom, upgraded recharts v2 -> latest, upgraded vite v5 -> v8.4.5).
+- Added Caddyfile (HTTPS reverse proxy for /api/*, /ws/*, web:80) for docker-compose.single-ec2.yml.
+- Added GitHub Actions postgres-rls-test job (postgis/postgis:16-3.4 + redis:7 service containers,
+  non-superuser/non-owner app_user role) + tests/test_postgres_rls.py + re-added web-build-and-audit.
+- Added tests/test_e2e_delivery_proof_flow.py (customer registers attempting role=super_admin ->
+  forced to customer -> creates order -> admin assigns -> rider uploads photo proof URL + photo +
+  OTP -> marks DELIVERED -> customer sees DELIVERED & tracking stops).
+- Updated docs/AIML_DISPATCH.md with honest disclaimer (synthetic metrics validate pipeline only)
+  and real-world time-split evaluation plan (vs routing API & constant-speed baselines; acceptance
+  AUC/Brier/calibration/top-1 hit; system metrics; shadow mode).
+
+Phase C — Live UI Wiring + OR-Tools + Enriched Decision Logs (Commit d1ac968, pushed):
+- DELETED web/src/data/mockData.ts and JS scoreRiderLocal heuristic.
+- Built web/src/api/client.ts (JWT header + automatic 401 refresh + CSV download),
+  useLiveSocket.ts (WebSocket /ws/live reconnect + exponential backoff + keepalive),
+  offlineQueue.ts (IndexedDB offline GPS queue).
+- Rewrote CustomerApp.tsx, RiderApp.tsx, AdminApp.tsx, and App.tsx on 100% live API + WebSocket.
+- Added always-visible red SOS button in Rider header (sends POST /api/v1/notifications/sos with
+  browser Geolocation GPS + message + vibration + confirmation banner) and working Notification
+  drawers with unread badges, Acknowledge SOS, and Mark-all-read on all 3 roles.
+- Added Admin Create Order modal, Customers tab, Staff Invite generator, Rider Applications
+  approve/reject UI, and Rider signature pad + photo picker + geofence hint banner.
+- Added dispatch/ortools_solver.py (OR-Tools PDPTW batching; re-added ortools>=9.10 for python<3.13
+  in dispatch/requirements.txt; clean fallback on Python 3.14 Windows).
+- Added Alembic 0004_enriched_dispatch_logs.py: enriched dispatch_decision_logs
+  (chosen_vehicle_type, solver_used, confidence, route_id, route_summary, traffic_snapshot,
+  weather_snapshot, cost_breakdown, safety_gates_fired, override_reason),
+  append-only assignment_outcomes table (auto-created on DELIVERED/FAILED/CANCELLED),
+  and order customer_rating/customer_tip/customer_feedback columns + POST /orders/{id}/rate.
+
+Phase D — Routing, Geocoding, Weather & Hotspots (Commit 44031b7, pushed):
+- Added backend/app/services/routing_service.py & backend/app/routers/routing.py:
+  - GET /api/v1/routing/geocode (TomTom if key set, free Nominatim fallback, cached)
+  - POST /api/v1/routing/routes (up to 3 alternatives: Fastest/Shortest/Avoid-traffic;
+    TomTom live traffic if TOMTOM_API_KEY set, free OSRM fallback labelled "Estimated, no live traffic")
+  - GET /api/v1/routing/weather (Open-Meteo live weather -> weather_factor & is_raining)
+  - GET /api/v1/routing/traffic-hotspots (Top 5 congested zones derived from rider GPS speeds
+    vs 28 km/h baseline + optional TomTom flow tile URL)
+- Upgraded MapView.tsx: clickable road polylines, hotspot circles, optional TomTom raster tiles,
+  smoothly gliding animated rider markers (~900ms lerp).
+- Upgraded CustomerApp route selector & AdminApp Top 5 Congested Zones + live weather chip +
+  passes live traffic_factor & weather_factor into AI Suggest / AI Auto-Allot.
+
+Phase E — Demo Credentials Cleanup (Commit 0a799c8, pushed):
+- Removed all hardcoded demo credentials & quick-fill buttons from web/src/features/AuthPage.tsx.
+- Saved them into gitignored DEMO_CREDENTIALS.txt for local testing only.
+
+Phase F — Auto-Plotted Fastest Path on Allotment (Local, NOT pushed yet):
+- Added orders.assigned_route JSON column (Alembic 0005_order_assigned_route.py).
+- Immediately computes & stores fastest path (Rider -> Pickup -> Drop when rider GPS exists)
+  on manual assign, AI auto-assign, and AI suggest approval; broadcasts over WS; returns in
+  GET /orders, GET /orders/{id}, and GET /orders/{id}/tracking.
+- Auto-plots polyline + ETA/distance/traffic badge in RiderApp (Active), CustomerApp (Track),
+  and AdminApp ("View Path" button on allotted orders).
+- Verified with test_allotment_automatically_plots_fastest_path (PASS).
+
+Phase G — Focused Constraint Scope + Single Shared Eligibility + Retrained ML v3.0 (Local, NOT pushed yet):
+User explicitly DROPPED:
+- Package dimensions (L x W x H)
+- Closed box / covered cabin distinction
+- Insulated bag vs. active refrigerated distinction (kept single cold_chain check)
+- EV battery / fuel % feature & range constraint
+- Separate rating / completion_rate / cancellation_rate columns
+- High-value order & priority customer gating
+
+User explicitly KEPT & IMPLEMENTED:
+1. Bulky item vehicle class (orders.is_bulky -> requires tempo, tata_ace, mini_truck, van, refrigerated_van)
+2. Narrow-lane / road-class vehicle access (orders.narrow_lane -> blocks large 4W/trucks, allows 2W/bicycles)
+3. Cost minimization (VEHICLE_COST_TABLE + per-vehicle overrides base_fare_inr/cost_per_km_inr/cost_per_min_inr
+   in DB; prefers smallest/EV lowest-cost eligible vehicle; OR-Tools sets per-vehicle arc & fixed costs)
+4. Cash deposit reset (cod_deposits table + POST /riders/{id}/cod/deposit, GET /riders/cod/deposits,
+   POST /riders/cod/deposits/{id}/approve|reject -> inserts "settled" cod_ledger row & resets rider.current_cod;
+   fixed CodLedger.order_id to nullable for settlement rows!)
+5. Existing 7 rules: on-shift, cold_chain, fragile trust >= 0.75, weight capacity, volume capacity,
+   COD cap, shift hours remaining.
+6. Single shared eligibility module (dispatch/eligibility.py) used identically by:
+   - Manual assign (backend/app/routers/orders.py -> returns 409 Conflict with exact reasons)
+   - AI/ML dispatch (dispatch/engine.py)
+   - OR-Tools batching (dispatch/ortools_solver.py)
+
+Retrained ML Model (dispatch/train_model.py -> hgb-dispatch-v3.0-1m):
+- Algorithm: Dual scikit-learn HistGradientBoostingRegressor (suitability score + ETA)
+- Learning Paradigm: Supervised Learning (NOT Reinforcement Learning)
+- Dataset: 1,000,000 SYNTHETIC rows (900k train / 100k test), 43.2 s training, 621.9 KB joblib artifact
+- 15 features (matches active backend DB columns 1:1, battery_or_fuel_pct removed):
+  dist_to_pickup_km, pickup_to_drop_km, traffic_factor, weather_factor, urgency_level,
+  is_fragile, needs_cold_chain, is_bulky, narrow_lane, rider_trust_score, rider_active_load,
+  cod_utilization, shift_remaining_pct, vehicle_type_match, estimated_cost_inr
+- Synthetic holdout metrics (PIPELINE VALIDATION ONLY — NOT real-world accuracy):
+  - Suitability Score: R^2 = 0.9878, MAE = 1.75
+  - ETA: R^2 = 0.9917, MAE = 2.72 min
+- Alembic 0006_bulky_narrow_cost_cod.py adds orders.{is_bulky,narrow_lane},
+  vehicles.{base_fare_inr,cost_per_km_inr,cost_per_min_inr}, cod_deposits table (with Postgres RLS),
+  and alters cod_ledger.order_id to nullable.
+- Seed script updated with diverse fleet (refrigerated_van, tempo, tata_ace, ev_scooter, motorbike)
+  and bulky / narrow-lane orders.
+- Minimal UI updates: bulky & narrow-lane toggles in CustomerApp & AdminApp Create Order;
+  COD "Deposit Cash & Reset COD Limit" flow in RiderApp; "COD Cash Deposit Approvals" table in AdminApp.
+
+==============================================================
+3. CURRENT VERIFICATION STATUS
+==============================================================
+- Frontend build: tsc && vite build -> 0 errors (789.60 kB JS / 227.18 kB gzip)
+- npm audit: 0 vulnerabilities (69 packages)
+- Backend pytest: 17 total test cases (16 run locally on SQLite, 1 Postgres RLS runs in GitHub Actions)
+- Local SQLite DB (backend/dispatchlive.db): freshly recreated & seeded with 0001..0006 schema
+- NOT pushed yet: Phase F (auto-plotted fastest path) and Phase G (shared eligibility, bulky,
+  narrow_lane, cost minimization, COD deposit reset, ML v3.0)
+
+==============================================================
+4. KNOWN GAPS & WHAT IS STILL LEFT
+==============================================================
+1. Commit & push Phase F and Phase G to GitHub.
+2. Verify GitHub Actions `postgres-rls-test` passes across ALL migrations 0001..0006 on real PostGIS.
+3. Cloud deployment with HTTPS (Step 6 — ON HOLD):
+   - Deploy docker-compose.single-ec2.yml on 1 EC2/Lightsail box (~$12-20/mo) with Caddy auto-TLS.
+   - HTTPS is REQUIRED for real navigator.geolocation on mobile phones.
+   - Strong prod SECRET_KEY, remove seeded accounts, nightly pg_dump to S3, firewall (80/443 only).
+4. External live road traffic (NOT active yet):
+   - Configure TOMTOM_API_KEY in backend/.env / server env to enable TomTom live traffic routing,
+     traffic flow raster tiles (green/amber/red), and Traffic Incidents API.
+   - Verify current TomTom overlay terms & free-tier quotas.
+5. Real-world data & ML validation:
+   - Replace synthetic training data with real assignment_outcomes rows once collected.
+   - Evaluate with time-based split against routing API ETA & constant-speed baselines;
+     shadow mode before promotion; replay greedy vs OR-Tools vs OR-Tools+ML.
+6. Production integrations still simulated/stubbed:
+   - RiderApp photo PoD does NOT yet execute actual HTTP PUT to S3 upload_url (only records s3_key).
+   - FCM push, AWS SNS SMS, AWS SES email are DB-simulated (status="sent_simulated").
+   - Real AWS Cognito JWKS RS256 verification not implemented (uses hardened local JWT HS256).
+   - Redis pub/sub subscriber loop in ws.py & distributed Redis rate limiter (only needed if >1 API instance).
+   - OpenTelemetry tracing exporter not wired.
+   - Privacy Policy page, explicit rider GPS consent screen, daily retention/purge cron.
+   - Code-splitting Vite bundle (>500 kB warning) & Playwright live browser E2E tests.
+   - k6 load test against deployed cloud server.
+   - Terraform ECS modules (only needed if moving beyond single EC2 box).
+   - Note: OR-Tools wheel is skipped on Python 3.14 Windows locally; active inside Python 3.12 Docker image.
+   - Note: Route polylines in Admin/Customer/Rider use OSRM/TomTom road routes when online, Haversine fallback when offline.
+   - Note: Manual assign currently has no "admin override" flag bypassing eligibility (always returns 409).
+
+==============================================================
+5. KEY FILES TO INSPECT FIRST
+==============================================================
+- dispatch/eligibility.py (single source of truth for rules & vehicle cost table)
+- dispatch/engine.py & dispatch/ortools_solver.py & dispatch/train_model.py
+- backend/app/models.py & backend/alembic/versions/0001..0006
+- backend/app/routers/{auth,orgs,orders,dispatch,locations,routing,notifications,reports,privacy,audit}.py
+- backend/app/services/routing_service.py
+- web/src/{App.tsx,api/client.ts,api/useLiveSocket.ts,api/offlineQueue.ts}
+- web/src/features/{AuthPage,CustomerApp,RiderApp,AdminApp}.tsx
+- web/src/ui/{MapView.tsx,components.tsx}
+- .github/workflows/ci-cd.yml & Caddyfile & docker-compose.single-ec2.yml
+- NEED2DO.txt

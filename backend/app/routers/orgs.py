@@ -6,9 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthUser, get_current_user, get_user_roles
 from app.db import get_db
-from app.models import Organisation, Rider, RiderApplication, Role, User, UserRole, Vehicle
+from app.models import CodDeposit, CodLedger, Organisation, Rider, RiderApplication, Role, User, UserRole, Vehicle
 from app.rbac import ROLES, assert_same_org, require_permission
-from app.schemas import OrgCreate, OrgSettingsUpdate, RiderApplicationCreate, RiderShiftRequest, RoleChangeRequest, UserCreate, VehicleCreate
+from app.schemas import CodDepositRequest, OrgCreate, OrgSettingsUpdate, RiderApplicationCreate, RiderShiftRequest, RoleChangeRequest, UserCreate, VehicleCreate
 from app.security import encrypt_pii, hash_password, mask_phone, decrypt_pii
 from app.services.audit import write_audit_log
 
@@ -134,6 +134,8 @@ async def list_users(user: AuthUser = Depends(get_current_user), db: AsyncSessio
             }
         )
     return out
+
+
 
 
 @router.post("/users", status_code=201)
@@ -271,6 +273,9 @@ async def create_vehicle(
         capacity_kg=payload.capacity_kg,
         capacity_vol=payload.capacity_vol,
         cold_chain=payload.cold_chain,
+        base_fare_inr=payload.base_fare_inr,
+        cost_per_km_inr=payload.cost_per_km_inr,
+        cost_per_min_inr=payload.cost_per_min_inr,
     )
     db.add(v)
     await db.flush()
@@ -334,6 +339,8 @@ async def list_riders(user: AuthUser = Depends(get_current_user), db: AsyncSessi
             }
         )
     return out
+
+
 
 
 @router.post("/riders/shift")
@@ -574,3 +581,135 @@ async def list_customers(user: AuthUser = Depends(get_current_user), db: AsyncSe
             }
         )
     return out
+
+
+@router.post("/riders/{rider_id}/cod/deposit", status_code=201)
+async def submit_cod_deposit(
+    rider_id: str,
+    payload: CodDepositRequest,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rider = (await db.execute(select(Rider).where(Rider.id == rider_id))).scalar_one_or_none()
+    if not rider:
+        raise HTTPException(status_code=404, detail="Rider not found")
+    assert_same_org(user.role, user.org_id, rider.org_id)
+    if user.role == "rider" and user.rider_id != rider.id:
+        raise HTTPException(status_code=403, detail="Riders can only deposit their own COD cash")
+    if user.role not in ("rider", "admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Not permitted to submit COD deposit")
+
+    dep = CodDeposit(
+        org_id=rider.org_id,
+        rider_id=rider.id,
+        amount=payload.amount,
+        reference_note=payload.reference_note,
+        status="pending",
+        submitted_by=user.id,
+    )
+    db.add(dep)
+    await db.flush()
+    await write_audit_log(
+        db,
+        org_id=rider.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="cod.deposit.submit",
+        resource_type="cod_deposit",
+        resource_id=dep.id,
+        after_state={"rider_id": rider.id, "amount": payload.amount},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {"id": dep.id, "rider_id": rider.id, "amount": dep.amount, "status": dep.status}
+
+
+@router.get("/riders/cod/deposits")
+async def list_cod_deposits(user: AuthUser = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    if user.role == "rider":
+        stmt = select(CodDeposit).where(CodDeposit.rider_id == user.rider_id)
+    else:
+        require_permission(user.role, "users:read")
+        stmt = select(CodDeposit)
+        if user.role != "super_admin":
+            stmt = stmt.where(CodDeposit.org_id == user.org_id)
+    rows = (await db.execute(stmt.order_by(CodDeposit.created_at.desc()))).scalars().all()
+    return [
+        {
+            "id": d.id,
+            "rider_id": d.rider_id,
+            "amount": d.amount,
+            "reference_note": d.reference_note,
+            "status": d.status,
+            "created_at": d.created_at.isoformat(),
+        }
+        for d in rows
+    ]
+
+
+@router.post("/riders/cod/deposits/{deposit_id}/approve")
+async def approve_cod_deposit(
+    deposit_id: str,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    require_permission(user.role, "users:manage")
+    dep = (await db.execute(select(CodDeposit).where(CodDeposit.id == deposit_id))).scalar_one_or_none()
+    if not dep:
+        raise HTTPException(status_code=404, detail="COD deposit not found")
+    assert_same_org(user.role, user.org_id, dep.org_id)
+    if dep.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Deposit already {dep.status}")
+
+    rider = (await db.execute(select(Rider).where(Rider.id == dep.rider_id))).scalar_one()
+    before_cod = rider.current_cod
+    rider.current_cod = round(max(0.0, rider.current_cod - dep.amount), 2)
+    dep.status = "approved"
+    dep.reviewed_by = user.id
+    dep.reviewed_at = datetime.now(timezone.utc)
+
+    db.add(
+        CodLedger(
+            org_id=rider.org_id,
+            rider_id=rider.id,
+            order_id=None,
+            amount=-dep.amount,
+            entry_type="settled",
+            verified_by=user.id,
+        )
+    )
+    await write_audit_log(
+        db,
+        org_id=rider.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="cod.deposit.approve",
+        resource_type="cod_deposit",
+        resource_id=dep.id,
+        before_state={"current_cod": before_cod},
+        after_state={"current_cod": rider.current_cod, "settled_amount": dep.amount},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {"id": dep.id, "status": "approved", "rider_id": rider.id, "new_current_cod": rider.current_cod}
+
+
+@router.post("/riders/cod/deposits/{deposit_id}/reject")
+async def reject_cod_deposit(
+    deposit_id: str,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    require_permission(user.role, "users:manage")
+    dep = (await db.execute(select(CodDeposit).where(CodDeposit.id == deposit_id))).scalar_one_or_none()
+    if not dep:
+        raise HTTPException(status_code=404, detail="COD deposit not found")
+    assert_same_org(user.role, user.org_id, dep.org_id)
+    dep.status = "rejected"
+    dep.reviewed_by = user.id
+    dep.reviewed_at = datetime.now(timezone.utc)
+    await db.commit()
+    return {"id": dep.id, "status": "rejected"}

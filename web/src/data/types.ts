@@ -53,6 +53,8 @@ export interface OrderRecord {
   volume_m3: number;
   fragile: boolean;
   temp_control: boolean;
+  is_bulky?: boolean;
+  narrow_lane?: boolean;
   urgency: string;
   cod_amount: number;
   cod_collected: boolean;
@@ -62,6 +64,19 @@ export interface OrderRecord {
   late_alert: boolean;
   sla_due_at: string | null;
   eta_minutes: number;
+  assigned_route?: {
+    route_id: string;
+    label: string;
+    distance_km: number;
+    eta_min: number;
+    traffic_delay_min: number;
+    traffic_ratio: number;
+    live_traffic: boolean;
+    source: string;
+    traffic_label?: string;
+    includes_rider_approach?: boolean;
+    polyline: [number, number][];
+  } | null;
   customer_rating: number | null;
   customer_tip: number | null;
   customer_feedback: string | null;
@@ -226,6 +241,15 @@ export interface CustomerSummary {
   order_count: number;
   delivered_count: number;
   is_active: boolean;
+}
+
+export interface CodDepositRecord {
+  id: string;
+  rider_id: string;
+  amount: number;
+  reference_note: string | null;
+  status: string;
+  created_at: string;
 }
 
 export interface RiderApplicationRecord {

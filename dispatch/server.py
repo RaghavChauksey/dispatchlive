@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 
 from engine import get_model_info, solve_dispatch
 
-app = FastAPI(title="DispatchLive AI/ML Dispatch Engine", version="2.0.0")
+app = FastAPI(title="DispatchLive AI/ML Dispatch Engine", version="3.0.0")
 
 
 class DispatchOrder(BaseModel):
@@ -16,6 +16,8 @@ class DispatchOrder(BaseModel):
     volume_m3: float = 0.01
     fragile: bool = False
     temp_control: bool = False
+    is_bulky: bool = False
+    narrow_lane: bool = False
     urgency: str = "normal"
     cod_amount: float = 0.0
 
@@ -30,6 +32,9 @@ class DispatchRider(BaseModel):
     capacity_kg: float = 50.0
     capacity_vol: float = 1.0
     cold_chain: bool = False
+    base_fare_inr: float | None = None
+    cost_per_km_inr: float | None = None
+    cost_per_min_inr: float | None = None
     trust_score: float = 0.85
     cod_cap: float = 10000.0
     current_cod: float = 0.0
@@ -38,7 +43,6 @@ class DispatchRider(BaseModel):
     current_load_kg: float = 0.0
     current_load_vol: float = 0.0
     active_orders: int = 0
-    battery_pct: float = 85.0
 
 
 class SuggestRequest(BaseModel):

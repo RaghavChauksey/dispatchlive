@@ -96,13 +96,16 @@ async def seed() -> None:
             r_res = await db.execute(select(Rider).where(Rider.user_id == ru.id))
             rider = r_res.scalar_one_or_none()
             if not rider:
+                vtype = "refrigerated_van" if i <= 2 else ("tempo" if i == 3 else ("tata_ace" if i == 4 else ("ev_scooter" if i <= 8 else "motorbike")))
+                cap_kg = 180.0 if vtype == "refrigerated_van" else (450.0 if vtype == "tempo" else (750.0 if vtype == "tata_ace" else 35.0))
+                cap_vol = 3.0 if vtype in ("refrigerated_van", "tempo", "tata_ace") else 0.4
                 vehicle = Vehicle(
                     org_id=org.id,
                     plate_number=f"KA-01-DL-{1000 + i}",
-                    vehicle_type="refrigerated_van" if i <= 3 else ("ev_scooter" if i <= 7 else "cargo_bike"),
-                    capacity_kg=120.0 if i <= 3 else 35.0,
-                    capacity_vol=2.5 if i <= 3 else 0.4,
-                    cold_chain=(i <= 3),
+                    vehicle_type=vtype,
+                    capacity_kg=cap_kg,
+                    capacity_vol=cap_vol,
+                    cold_chain=(i <= 2),
                 )
                 db.add(vehicle)
                 await db.flush()
@@ -164,6 +167,8 @@ async def seed() -> None:
                     volume_m3=round(rng.uniform(0.01, 0.25), 3),
                     fragile=(idx % 5 == 0),
                     temp_control=(idx % 6 == 0),
+                    is_bulky=(idx % 7 == 0),
+                    narrow_lane=(idx % 4 == 0 and idx % 7 != 0),
                     urgency=urgencies[idx % len(urgencies)],
                     cod_amount=float(rng.choice([0, 0, 250, 499, 1200, 2400])),
                     cod_collected=(st == "DELIVERED"),

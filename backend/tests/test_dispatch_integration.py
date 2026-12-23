@@ -10,7 +10,7 @@ async def test_dispatch_ml_suggest_auto_assign_manual_and_logs(client, db_setup)
     info = await client.get("/api/v1/dispatch/model-info", headers=disp_h)
     assert info.status_code == 200
     assert info.json()["loaded"] is True
-    assert info.json()["version"] == "hgb-dispatch-v2.0-1m"
+    assert info.json()["version"] == "hgb-dispatch-v3.0-1m"
 
     # Order 1: cold-chain + fragile (only rider1 qualifies)
     o1 = (
@@ -103,7 +103,7 @@ async def test_dispatch_ml_suggest_auto_assign_manual_and_logs(client, db_setup)
     modes = {l["mode"] for l in logs}
     assert {"manual", "ai_auto", "ai_unassigned"}.issubset(modes)
     ai_entry = next(l for l in logs if l["mode"] == "ai_auto")
-    assert ai_entry["model_version"] == "hgb-dispatch-v2.0-1m"
+    assert ai_entry["model_version"] == "hgb-dispatch-v3.0-1m"
     assert ai_entry["predicted_score"] is not None
     assert ai_entry["feature_snapshot"] is not None
     assert ai_entry["cost_breakdown"] is not None

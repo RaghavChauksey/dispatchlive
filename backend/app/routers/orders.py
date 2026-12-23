@@ -10,7 +10,7 @@ from app.auth import AuthUser, get_current_user
 from app.config import get_settings
 from app.db import get_db
 from app.geo import estimate_eta_minutes, haversine_meters
-from app.models import Assignment, AssignmentOutcome, CodLedger, DispatchDecisionLog, Order, OrderItem, ProofOfDelivery, Rider, StatusEvent, User
+from app.models import Assignment, AssignmentOutcome, CodLedger, DispatchDecisionLog, Order, OrderItem, ProofOfDelivery, Rider, StatusEvent, User, Vehicle
 from app.rbac import assert_same_org, require_permission
 from app.schemas import (
     AssignOrderRequest,
@@ -24,9 +24,18 @@ from app.schemas import (
 from app.security import decrypt_pii, encrypt_pii, hash_password, mask_phone, verify_password
 from app.services.audit import write_audit_log
 from app.services.notifications import send_notification
+from app.services.routing_service import compute_fastest_route
 from app.services.storage import generate_pod_upload_url
 from app.state_machine import ACTIVE_TRACKING_STATUSES, is_valid_transition
 from app.ws import ws_hub
+
+import sys as _sys
+from pathlib import Path as _Path
+
+_DISPATCH_DIR = str(_Path(__file__).resolve().parents[3] / "dispatch")
+if _DISPATCH_DIR not in _sys.path:
+    _sys.path.insert(0, _DISPATCH_DIR)
+from eligibility import check_eligibility, compute_trip_cost_breakdown  # type: ignore
 
 router = APIRouter(prefix="/api/v1/orders", tags=["orders"])
 
@@ -60,6 +69,8 @@ def _serialize_order(o: Order, role: str, include_otp: str | None = None) -> dic
         "volume_m3": o.volume_m3,
         "fragile": o.fragile,
         "temp_control": o.temp_control,
+        "is_bulky": o.is_bulky,
+        "narrow_lane": o.narrow_lane,
         "urgency": o.urgency,
         "cod_amount": o.cod_amount,
         "cod_collected": o.cod_collected,
@@ -68,7 +79,8 @@ def _serialize_order(o: Order, role: str, include_otp: str | None = None) -> dic
         "anomaly_flag": o.anomaly_flag,
         "late_alert": late,
         "sla_due_at": o.sla_due_at.isoformat() if o.sla_due_at else None,
-        "eta_minutes": estimate_eta_minutes(o.pickup_lat, o.pickup_lng, o.drop_lat, o.drop_lng),
+        "eta_minutes": (o.assigned_route.get("eta_min") if isinstance(o.assigned_route, dict) and o.assigned_route.get("eta_min") else estimate_eta_minutes(o.pickup_lat, o.pickup_lng, o.drop_lat, o.drop_lng)),
+        "assigned_route": o.assigned_route,
         "customer_rating": o.customer_rating,
         "customer_tip": o.customer_tip,
         "customer_feedback": o.customer_feedback,
@@ -158,6 +170,8 @@ async def create_order(
         volume_m3=payload.volume_m3,
         fragile=payload.fragile,
         temp_control=payload.temp_control,
+        is_bulky=payload.is_bulky,
+        narrow_lane=payload.narrow_lane,
         urgency=payload.urgency,
         cod_amount=payload.cod_amount,
         otp_hash=hash_password(otp_plain),
@@ -253,6 +267,10 @@ async def update_order(
         order.fragile = payload.fragile
     if payload.temp_control is not None:
         order.temp_control = payload.temp_control
+    if payload.is_bulky is not None:
+        order.is_bulky = payload.is_bulky
+    if payload.narrow_lane is not None:
+        order.narrow_lane = payload.narrow_lane
     if payload.urgency is not None:
         order.urgency = payload.urgency
     if payload.notes is not None:
@@ -296,10 +314,59 @@ async def assign_order(
             detail=f"Cannot assign order in status '{order.status}'",
         )
 
+    # Single shared eligibility check (same rules as AI/ML & OR-Tools!)
+    vehicle = (await db.execute(select(Vehicle).where(Vehicle.id == rider.vehicle_id))).scalar_one_or_none() if rider.vehicle_id else None
+    rider_ctx = {
+        "on_shift": rider.on_shift,
+        "vehicle_type": vehicle.vehicle_type if vehicle else "ev_scooter",
+        "capacity_kg": vehicle.capacity_kg if vehicle else 50.0,
+        "capacity_vol": vehicle.capacity_vol if vehicle else 1.0,
+        "cold_chain": vehicle.cold_chain if vehicle else False,
+        "trust_score": rider.trust_score,
+        "cod_cap": rider.cod_cap,
+        "current_cod": rider.current_cod,
+        "shift_hours_limit": rider.shift_hours_limit,
+    }
+    order_ctx = {
+        "weight_kg": order.weight_kg,
+        "volume_m3": order.volume_m3,
+        "fragile": order.fragile,
+        "temp_control": order.temp_control,
+        "is_bulky": order.is_bulky,
+        "narrow_lane": order.narrow_lane,
+        "cod_amount": order.cod_amount,
+    }
+    violations = check_eligibility(rider_ctx, order_ctx)
+    if violations:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Rider ineligible for this order: " + "; ".join(violations),
+        )
+
     prev_status = order.status
     prev_rider = order.assigned_rider_id
+    fastest_route = await compute_fastest_route(
+        pickup_lat=order.pickup_lat,
+        pickup_lng=order.pickup_lng,
+        drop_lat=order.drop_lat,
+        drop_lng=order.drop_lng,
+        rider_lat=rider.last_lat,
+        rider_lng=rider.last_lng,
+    )
+    cost_bd = compute_trip_cost_breakdown(
+        rider_ctx["vehicle_type"],
+        fastest_route["distance_km"],
+        fastest_route["eta_min"],
+        urgency=order.urgency,
+        cost_override={
+            "base_fare_inr": vehicle.base_fare_inr if vehicle else None,
+            "cost_per_km_inr": vehicle.cost_per_km_inr if vehicle else None,
+            "cost_per_min_inr": vehicle.cost_per_min_inr if vehicle else None,
+        },
+    )
     order.assigned_rider_id = rider.id
     order.status = "ASSIGNED"
+    order.assigned_route = fastest_route
 
     db.add(
         Assignment(
@@ -316,15 +383,21 @@ async def assign_order(
             org_id=order.org_id,
             order_id=order.id,
             rider_id=rider.id,
+            chosen_vehicle_type=rider_ctx["vehicle_type"],
             mode="manual",
+            solver_used="manual",
             model_version=None,
             predicted_score=None,
-            predicted_eta_min=estimate_eta_minutes(
-                rider.last_lat or order.pickup_lat,
-                rider.last_lng or order.pickup_lng,
-                order.drop_lat,
-                order.drop_lng,
-            ),
+            predicted_eta_min=fastest_route["eta_min"],
+            route_id=fastest_route["route_id"],
+            route_summary={
+                "distance_km": fastest_route["distance_km"],
+                "eta_min": fastest_route["eta_min"],
+                "source": fastest_route["source"],
+                "traffic_label": fastest_route["traffic_label"],
+                "includes_rider_approach": fastest_route["includes_rider_approach"],
+            },
+            cost_breakdown=cost_bd,
             reason=payload.reason or "Manual allotment by admin/dispatcher",
             decided_by=user.id,
         )
@@ -367,7 +440,7 @@ async def assign_order(
         order.id,
         rider.id,
         order.customer_id,
-        {"order_id": order.id, "status": "ASSIGNED", "rider_id": rider.id},
+        {"order_id": order.id, "status": "ASSIGNED", "rider_id": rider.id, "assigned_route": fastest_route},
     )
     return _serialize_order(order, user.role)
 
@@ -721,7 +794,8 @@ async def customer_track_order(
         "pickup": {"lat": order.pickup_lat, "lng": order.pickup_lng},
         "drop": {"lat": order.drop_lat, "lng": order.drop_lng},
         "rider_location": rider_location,
-        "eta_minutes": eta,
+        "assigned_route": order.assigned_route,
+        "eta_minutes": (order.assigned_route.get("eta_min") if isinstance(order.assigned_route, dict) and order.assigned_route.get("eta_min") else eta),
     }
 
 
