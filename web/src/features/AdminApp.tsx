@@ -25,6 +25,7 @@ import { apiDownloadCsv, apiFetch } from "../api/client";
 import {
   AppNotification,
   AuditLogRecord,
+  CodDepositRecord,
   CustomerSummary,
   DispatchLogRecord,
   DispatchMode,
@@ -38,7 +39,7 @@ import {
   RiderRecord,
 } from "../data/types";
 import { AvatarWithPresenceDot, KpiTile, StatusChip } from "../ui/components";
-import { MapView, TrafficHotspot } from "../ui/MapView";
+import { MapView, RouteOption, TrafficHotspot } from "../ui/MapView";
 
 interface Props {
   userName: string;
@@ -120,6 +121,7 @@ export function AdminApp({
   const [notifOpen, setNotifOpen] = useState(false);
   const [suggestModal, setSuggestModal] = useState<DispatchSuggestResponse | null>(null);
   const [selectedLog, setSelectedLog] = useState<DispatchLogRecord | null>(null);
+  const [focusedMapOrder, setFocusedMapOrder] = useState<OrderRecord | null>(null);
   const [logModeFilter, setLogModeFilter] = useState("all");
   const [createOpen, setCreateOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -137,13 +139,33 @@ export function AdminApp({
     weight_kg: 2.0,
     fragile: false,
     temp_control: false,
+    is_bulky: false,
+    narrow_lane: false,
     urgency: "normal",
     cod_amount: 0,
   });
-
+  const [codDeposits, setCodDeposits] = useState<CodDepositRecord[]>([]);
   const canAudit = ["super_admin", "admin", "auditor"].includes(userRole);
   const canDispatch = ["super_admin", "admin", "dispatcher"].includes(userRole);
   const canManage = ["super_admin", "admin"].includes(userRole);
+
+  useEffect(() => {
+    if (!canManage) return;
+    apiFetch<CodDepositRecord[]>("/api/v1/riders/cod/deposits").then(setCodDeposits).catch(() => {});
+  }, [canManage, orders.length]);
+
+  async function handleCodDeposit(id: string, action: "approve" | "reject") {
+    try {
+      await apiFetch(`/api/v1/riders/cod/deposits/${id}/${action}`, { method: "POST" });
+      const fresh = await apiFetch<CodDepositRecord[]>("/api/v1/riders/cod/deposits");
+      setCodDeposits(fresh);
+      onRefresh();
+      onNotify(`COD deposit ${action}d.`);
+    } catch (e: any) {
+      onNotify(e.message || "COD deposit action failed");
+    }
+  }
+
   const pendingOrders = orders.filter((o) => o.status === "CREATED");
   const staleLocations = locations.filter((l) => l.stale_gps_alert);
   const unreadNotifs = notifications.filter((n) => n.status !== "read");
@@ -420,11 +442,22 @@ export function AdminApp({
                 <MapView
                   riders={locations}
                   orders={orders}
+                  focusOrder={focusedMapOrder}
+                  routes={focusedMapOrder?.assigned_route ? [focusedMapOrder.assigned_route as RouteOption] : []}
+                  selectedRouteId={focusedMapOrder?.assigned_route?.route_id || null}
                   hotspots={hotspots}
                   showHotspots={showHotspots}
                   trafficTileUrl={trafficTileUrl}
                   height={500}
                 />
+                {focusedMapOrder?.assigned_route && (
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+                    <span className="chip" style={{ background: "var(--primary-soft)", color: "var(--primary)", fontSize: 11 }}>
+                      Showing {focusedMapOrder.external_ref} fastest route • {focusedMapOrder.assigned_route.distance_km} km • ~{focusedMapOrder.assigned_route.eta_min} min
+                    </span>
+                    <button style={{ minHeight: 30, padding: "4px 8px", fontSize: 11 }} onClick={() => setFocusedMapOrder(null)}>Clear route</button>
+                  </div>
+                )}
               </div>
               <div className="card col-4">
                 <h3 style={{ marginTop: 0 }}>Top 5 Congested Zones</h3>
@@ -471,12 +504,17 @@ export function AdminApp({
                       <tr key={o.id}>
                         <td className="tabular" style={{ fontWeight: 700 }}>{o.external_ref}</td>
                         <td style={{ fontSize: 12, color: "var(--muted)" }}>{o.pickup_address} → {o.drop_address}</td>
-                        <td style={{ fontSize: 12 }}>{o.weight_kg}kg {o.temp_control ? "❄" : ""} {o.fragile ? "⚠" : ""} {o.cod_amount > 0 ? `COD ₹${o.cod_amount}` : ""}</td>
+                        <td style={{ fontSize: 12 }}>{o.weight_kg}kg {o.temp_control ? "❄" : ""} {o.fragile ? "⚠" : ""} {o.is_bulky ? "📦Bulky" : ""} {o.narrow_lane ? "↔Narrow" : ""} {o.cod_amount > 0 ? `COD ₹${o.cod_amount}` : ""}</td>
                         <td><StatusChip status={o.status} /></td>
                         <td>{o.assigned_rider_id ? riders.find((r) => r.id === o.assigned_rider_id)?.name || o.assigned_rider_id.slice(0, 6) : "—"}</td>
                         <td>
                           {canDispatch && o.status === "CREATED" && (
                             <button style={{ minHeight: 32, padding: "4px 8px", fontSize: 12 }} onClick={() => setDrawerOrder(o)}>Allot</button>
+                          )}
+                          {o.assigned_route && (
+                            <button style={{ minHeight: 32, padding: "4px 8px", fontSize: 12 }} onClick={() => { setFocusedMapOrder(o); setSection("map"); }}>
+                              View Path
+                            </button>
                           )}
                         </td>
                       </tr>
@@ -545,6 +583,39 @@ export function AdminApp({
                   </table>
                 </div>
               </div>
+
+              {canManage && (
+                <div className="card">
+                  <h3 style={{ marginTop: 0 }}>COD Cash Deposit Approvals ({codDeposits.filter((d) => d.status === "pending").length} pending)</h3>
+                  {codDeposits.length === 0 ? (
+                    <div style={{ color: "var(--muted)", fontSize: 13 }}>No COD deposits submitted yet.</div>
+                  ) : (
+                    <div className="table-scroll">
+                      <table className="table">
+                        <thead><tr><th>Rider</th><th>Amount</th><th>Note</th><th>Status</th><th>Action</th></tr></thead>
+                        <tbody>
+                          {codDeposits.map((d) => (
+                            <tr key={d.id}>
+                              <td>{riders.find((r) => r.id === d.rider_id)?.name || d.rider_id.slice(0, 8)}</td>
+                              <td className="tabular">₹{d.amount}</td>
+                              <td style={{ fontSize: 12 }}>{d.reference_note || "—"}</td>
+                              <td>{d.status}</td>
+                              <td>
+                                {d.status === "pending" && (
+                                  <div style={{ display: "flex", gap: 6 }}>
+                                    <button className="btn-teal" style={{ minHeight: 30, padding: "4px 8px", fontSize: 11 }} onClick={() => handleCodDeposit(d.id, "approve")}>Approve &amp; Reset</button>
+                                    <button className="btn-danger" style={{ minHeight: 30, padding: "4px 8px", fontSize: 11 }} onClick={() => handleCodDeposit(d.id, "reject")}>Reject</button>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -753,6 +824,14 @@ export function AdminApp({
               <input type="number" value={newOrder.weight_kg} onChange={(e) => setNewOrder({ ...newOrder, weight_kg: Number(e.target.value) })} placeholder="Weight kg" />
               <input type="number" value={newOrder.cod_amount} onChange={(e) => setNewOrder({ ...newOrder, cod_amount: Number(e.target.value) })} placeholder="COD ₹" />
             </div>
+            <label style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+              <span>Bulky item (tempo/truck required)</span>
+              <input type="checkbox" checked={newOrder.is_bulky} onChange={(e) => setNewOrder({ ...newOrder, is_bulky: e.target.checked, narrow_lane: e.target.checked ? false : newOrder.narrow_lane })} style={{ width: 18, minHeight: 18 }} />
+            </label>
+            <label style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+              <span>Narrow lane (2-wheeler only)</span>
+              <input type="checkbox" checked={newOrder.narrow_lane} onChange={(e) => setNewOrder({ ...newOrder, narrow_lane: e.target.checked, is_bulky: e.target.checked ? false : newOrder.is_bulky })} style={{ width: 18, minHeight: 18 }} />
+            </label>
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <button onClick={() => setCreateOpen(false)}>Cancel</button>
               <button className="btn-primary" onClick={createOrderAdmin}>Create</button>

@@ -86,6 +86,9 @@ class Vehicle(Base):
     capacity_kg: Mapped[float] = mapped_column(Float, default=50.0, nullable=False)
     capacity_vol: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     cold_chain: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    base_fare_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_per_km_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_per_min_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -142,6 +145,8 @@ class Order(Base):
     volume_m3: Mapped[float] = mapped_column(Float, default=0.01, nullable=False)
     fragile: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     temp_control: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_bulky: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    narrow_lane: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     urgency: Mapped[str] = mapped_column(String(20), default="normal", nullable=False)
     cod_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     cod_collected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -152,6 +157,7 @@ class Order(Base):
     customer_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
     customer_tip: Mapped[float | None] = mapped_column(Float, nullable=True)
     customer_feedback: Mapped[str | None] = mapped_column(Text, nullable=True)
+    assigned_route: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     sla_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
@@ -237,13 +243,29 @@ class ProofOfDelivery(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class CodDeposit(Base):
+    """Rider COD cash deposit requests approved by admin to reset rider.current_cod."""
+    __tablename__ = "cod_deposits"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organisations.id"), nullable=False, index=True)
+    rider_id: Mapped[str] = mapped_column(String(36), ForeignKey("riders.id"), nullable=False, index=True)
+    amount: Mapped[float] = mapped_column(Float, nullable=False)
+    reference_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)  # pending | approved | rejected
+    submitted_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)
+    reviewed_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class CodLedger(Base):
     __tablename__ = "cod_ledger"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organisations.id"), nullable=False, index=True)
     rider_id: Mapped[str] = mapped_column(String(36), ForeignKey("riders.id"), nullable=False, index=True)
-    order_id: Mapped[str] = mapped_column(String(36), ForeignKey("orders.id"), nullable=False, index=True)
+    order_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("orders.id"), nullable=True, index=True)
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     entry_type: Mapped[str] = mapped_column(String(30), nullable=False)  # collected | settled
     verified_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), nullable=False)

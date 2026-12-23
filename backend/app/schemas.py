@@ -95,6 +95,14 @@ class VehicleCreate(BaseModel):
     capacity_kg: float = Field(gt=0, default=50.0)
     capacity_vol: float = Field(gt=0, default=1.0)
     cold_chain: bool = False
+    base_fare_inr: float | None = Field(default=None, ge=0)
+    cost_per_km_inr: float | None = Field(default=None, ge=0)
+    cost_per_min_inr: float | None = Field(default=None, ge=0)
+
+
+class CodDepositRequest(BaseModel):
+    amount: float = Field(gt=0)
+    reference_note: str | None = Field(default=None, max_length=250)
 
 
 class RiderShiftRequest(BaseModel):
@@ -122,6 +130,8 @@ class OrderCreate(BaseModel):
     volume_m3: float = Field(gt=0, default=0.01)
     fragile: bool = False
     temp_control: bool = False
+    is_bulky: bool = False
+    narrow_lane: bool = False
     urgency: str = "normal"
     cod_amount: float = Field(ge=0, default=0.0)
     notes: str | None = None
@@ -136,6 +146,8 @@ class OrderUpdate(BaseModel):
     volume_m3: float | None = Field(default=None, gt=0)
     fragile: bool | None = None
     temp_control: bool | None = None
+    is_bulky: bool | None = None
+    narrow_lane: bool | None = None
     urgency: str | None = None
     notes: str | None = None
 

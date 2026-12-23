@@ -60,6 +60,8 @@ export function CustomerApp({
   const [weight, setWeight] = useState(2.5);
   const [fragile, setFragile] = useState(false);
   const [tempControl, setTempControl] = useState(false);
+  const [isBulky, setIsBulky] = useState(false);
+  const [narrowLane, setNarrowLane] = useState(false);
   const [urgency, setUrgency] = useState("normal");
   const [codAmount, setCodAmount] = useState(0);
   const [notes, setNotes] = useState("");
@@ -159,6 +161,8 @@ export function CustomerApp({
           weight_kg: Number(weight),
           fragile,
           temp_control: tempControl,
+          is_bulky: isBulky,
+          narrow_lane: narrowLane,
           urgency,
           cod_amount: Number(codAmount),
           notes: notes || null,
@@ -403,6 +407,14 @@ export function CustomerApp({
                     <span>Temperature control (cold chain)</span>
                     <input type="checkbox" checked={tempControl} onChange={(e) => setTempControl(e.target.checked)} style={{ width: 18, minHeight: 18 }} />
                   </label>
+                  <label style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                    <span>Bulky item (furniture/appliance → tempo/truck)</span>
+                    <input type="checkbox" checked={isBulky} onChange={(e) => { setIsBulky(e.target.checked); if (e.target.checked) setNarrowLane(false); }} style={{ width: 18, minHeight: 18 }} />
+                  </label>
+                  <label style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                    <span>Narrow lane / congested market (2-wheeler only)</span>
+                    <input type="checkbox" checked={narrowLane} onChange={(e) => { setNarrowLane(e.target.checked); if (e.target.checked) setIsBulky(false); }} style={{ width: 18, minHeight: 18 }} />
+                  </label>
                 </div>
                 <select value={urgency} onChange={(e) => setUrgency(e.target.value)}>
                   <option value="normal">Normal</option>
@@ -429,8 +441,15 @@ export function CustomerApp({
                 riders={[]}
                 focusOrder={orderDetail}
                 customerRiderPin={tracking?.tracking_active ? tracking.rider_location : null}
+                routes={orderDetail?.assigned_route ? [orderDetail.assigned_route as RouteOption] : []}
+                selectedRouteId={orderDetail?.assigned_route?.route_id || null}
                 height={220}
               />
+              {orderDetail?.assigned_route && (
+                <div className="chip" style={{ background: "var(--primary-soft)", color: "var(--primary)", fontSize: 11 }}>
+                  Fastest path plotted • {orderDetail.assigned_route.distance_km} km • ~{orderDetail.assigned_route.eta_min} min • {orderDetail.assigned_route.traffic_label || orderDetail.assigned_route.source}
+                </div>
+              )}
               {orderDetail && (
                 <div className="sheet">
                   <div className="sheet-handle" />

@@ -4,7 +4,7 @@ import { apiFetch } from "../api/client";
 import { countPendingPings, enqueuePing, getPendingPings, removePings } from "../api/offlineQueue";
 import { AppNotification, OrderRecord, OrderStatus, RiderRecord } from "../data/types";
 import { EmptyState, LocationSharingPill, OfflineBanner, StatusChip, SwipeToConfirmButton } from "../ui/components";
-import { MapView } from "../ui/MapView";
+import { MapView, RouteOption } from "../ui/MapView";
 
 interface Props {
   riderProfile: RiderRecord | null;
@@ -47,6 +47,26 @@ export function RiderApp({
   const [sosSending, setSosSending] = useState(false);
   const [sosSentAt, setSosSentAt] = useState<string | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [depositOpen, setDepositOpen] = useState(false);
+  const [depositAmt, setDepositAmt] = useState("");
+  const [depositNote, setDepositNote] = useState("Cash handed over at hub");
+
+  async function submitCodDeposit() {
+    if (!riderProfile) return;
+    const amt = Number(depositAmt);
+    if (!amt || amt <= 0) return;
+    try {
+      await apiFetch(`/api/v1/riders/${riderProfile.id}/cod/deposit`, {
+        method: "POST",
+        body: JSON.stringify({ amount: amt, reference_note: depositNote }),
+      });
+      setDepositOpen(false);
+      setDepositAmt("");
+      onNotify("COD deposit submitted for admin approval.");
+    } catch (e: any) {
+      onNotify(e.message || "Deposit request failed");
+    }
+  }
   const sigCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawing = useRef(false);
   const [hasSig, setHasSig] = useState(false);
@@ -254,6 +274,11 @@ export function RiderApp({
               <div style={{ height: 10, borderRadius: 99, background: "var(--surface-alt)", marginTop: 8, overflow: "hidden" }}>
                 <div style={{ width: `${codRatio * 100}%`, height: "100%", background: codColor, borderRadius: 99 }} />
               </div>
+              {(riderProfile?.current_cod || 0) > 0 && (
+                <button style={{ marginTop: 10, width: "100%", minHeight: 36, fontSize: 12 }} onClick={() => { setDepositAmt(String(riderProfile?.current_cod || 0)); setDepositOpen(true); }}>
+                  Deposit Cash &amp; Reset COD Limit
+                </button>
+              )}
             </div>
 
             <div className="card">
@@ -278,7 +303,33 @@ export function RiderApp({
         {tab === "active" && (
           activeOrder ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <MapView riders={[]} focusOrder={activeOrder} height={210} />
+              <MapView
+                riders={
+                  riderProfile?.last_lat != null && riderProfile?.last_lng != null
+                    ? [
+                        {
+                          rider_id: riderProfile.id,
+                          on_shift: riderProfile.on_shift,
+                          status: riderProfile.status,
+                          lat: riderProfile.last_lat,
+                          lng: riderProfile.last_lng,
+                          last_ping_at: riderProfile.last_ping_at,
+                          age_seconds: 0,
+                          stale_gps_alert: false,
+                        },
+                      ]
+                    : []
+                }
+                focusOrder={activeOrder}
+                routes={activeOrder.assigned_route ? [activeOrder.assigned_route as RouteOption] : []}
+                selectedRouteId={activeOrder.assigned_route?.route_id || null}
+                height={220}
+              />
+              {activeOrder.assigned_route && (
+                <div className="chip" style={{ background: "var(--primary-soft)", color: "var(--primary)", fontSize: 11 }}>
+                  Fastest route plotted • {activeOrder.assigned_route.distance_km} km • ~{activeOrder.assigned_route.eta_min} min • {activeOrder.assigned_route.traffic_label || activeOrder.assigned_route.source}
+                </div>
+              )}
               <div className="sheet">
                 <div className="sheet-handle" />
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -372,6 +423,20 @@ export function RiderApp({
           </div>
         )}
       </div>
+
+      {depositOpen && (
+        <div className="modal-backdrop">
+          <div className="card" style={{ width: "min(360px, 94vw)", display: "flex", flexDirection: "column", gap: 10 }}>
+            <h3 style={{ margin: 0 }}>Deposit COD Cash</h3>
+            <input type="number" value={depositAmt} onChange={(e) => setDepositAmt(e.target.value)} placeholder="Amount (₹)" />
+            <input value={depositNote} onChange={(e) => setDepositNote(e.target.value)} placeholder="Reference / receipt note" />
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              <button onClick={() => setDepositOpen(false)}>Cancel</button>
+              <button className="btn-teal" onClick={submitCodDeposit}>Submit Deposit</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {sosOpen && (
         <div className="modal-backdrop">

@@ -1,11 +1,4 @@
-"""Pickup-and-delivery dispatch engine combining OR-Tools batching + ML scoring.
-
-Hard operational constraints are enforced deterministically BEFORE optimization.
-When OR-Tools is installed, it jointly solves pickup-and-delivery batching
-(who takes what and in what stop order) under capacity, cold-chain, COD, and
-shift limits. When OR-Tools is unavailable (e.g. Python 3.14 Windows), falls
-back cleanly to ML-ranked greedy dispatch.
-"""
+"""Pickup-and-delivery dispatch engine combining shared rules, OR-Tools batching, and ML scoring."""
 from __future__ import annotations
 
 import json
@@ -17,6 +10,7 @@ from typing import Any
 import joblib
 import numpy as np
 
+from eligibility import check_eligibility, compute_trip_cost_breakdown
 from ortools_solver import HAS_ORTOOLS, solve_pickup_delivery_ortools
 
 MODEL_DIR = Path(__file__).resolve().parent / "model"
@@ -44,16 +38,21 @@ def _load_model() -> tuple[dict[str, Any] | None, dict[str, Any]]:
     return _MODEL_ARTIFACT, _MODEL_META or {}
 
 
+def reload_model() -> None:
+    global _MODEL_ARTIFACT, _MODEL_META
+    _MODEL_ARTIFACT = None
+    _MODEL_META = None
+
+
 def get_model_info() -> dict[str, Any]:
     artifact, meta = _load_model()
     base = dict(meta) if (artifact and meta) else {
         "version": "heuristic-fallback-v1",
         "algorithm": "Deterministic weighted constraint heuristic",
-        "training_strategy": "Run python dispatch/train_model.py to train local ML artifact",
     }
     base["loaded"] = artifact is not None
     base["ortools_available"] = HAS_ORTOOLS
-    base["warning"] = "Synthetic training metrics validate the pipeline only — not real-world accuracy."
+    base["warning"] = "Synthetic training metrics validate the pipeline only — NOT real-world accuracy."
     return base
 
 
@@ -67,49 +66,23 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
 
 
 def _vehicle_match_score(rider: dict[str, Any], order: dict[str, Any]) -> float:
+    vtype = str(rider.get("vehicle_type", "")).lower()
+    if order.get("is_bulky") and vtype in ("tempo", "tata_ace", "mini_truck", "van", "refrigerated_van"):
+        return 1.0
     if order.get("temp_control") and rider.get("cold_chain"):
         return 1.0
+    if order.get("narrow_lane") and vtype in ("bicycle", "ev_scooter", "cargo_bike", "bike", "motorbike"):
+        return 1.0
     weight = float(order.get("weight_kg", 1.0))
-    cap = float(rider.get("capacity_kg", 50.0))
-    vtype = str(rider.get("vehicle_type", "")).lower()
-    if weight <= 5 and vtype in ("ev_scooter", "bike", "cargo_bike", "motorbike"):
+    if weight <= 5 and vtype in ("ev_scooter", "bicycle", "bike", "cargo_bike", "motorbike"):
         return 1.0
-    if weight > 25 and cap >= 80:
+    if weight > 25 and float(rider.get("capacity_kg", 50.0)) >= 80:
         return 1.0
-    if weight > 10 and vtype in ("bike",):
-        return 0.6
-    return 0.85
-
-
-def _check_constraints(
-    rider: dict[str, Any],
-    order: dict[str, Any],
-    load_kg: float,
-    load_vol: float,
-    hours_used: float,
-    trip_hours: float,
-) -> list[str]:
-    reasons: list[str] = []
-    if not rider.get("on_shift", False):
-        reasons.append("Rider is off shift")
-    if order.get("temp_control") and not rider.get("cold_chain", False):
-        reasons.append("No cold storage")
-    if order.get("fragile") and float(rider.get("trust_score", 0.0)) < 0.75:
-        reasons.append("Trust score below 0.75 for fragile order")
-    if load_kg + float(order.get("weight_kg", 0.0)) > float(rider.get("capacity_kg", 0.0)):
-        reasons.append("Too heavy for vehicle capacity")
-    if load_vol + float(order.get("volume_m3", 0.0)) > float(rider.get("capacity_vol", 0.0)):
-        reasons.append("Exceeds vehicle volume capacity")
-    cod_amount = float(order.get("cod_amount", 0.0))
-    if cod_amount > 0 and (float(rider.get("current_cod", 0.0)) + cod_amount) > float(rider.get("cod_cap", 0.0)):
-        reasons.append("COD cap reached")
-    if hours_used + trip_hours > float(rider.get("shift_hours_limit", 8.0)):
-        reasons.append("Shift ending soon")
-    return reasons
+    return 0.8
 
 
 def _predict_pair(feature_map: dict[str, float], artifact: dict[str, Any] | None) -> tuple[float, float]:
-    if artifact is not None:
+    if artifact is not None and all(name in feature_map for name in artifact["features"]):
         ordered = [feature_map[name] for name in artifact["features"]]
         arr = np.array([ordered], dtype=float)
         score = float(np.clip(artifact["score_model"].predict(arr)[0], 0.0, 100.0))
@@ -122,29 +95,15 @@ def _predict_pair(feature_map: dict[str, float], artifact: dict[str, Any] | None
         0.0,
         min(
             100.0,
-            82.0
-            - feature_map["dist_to_pickup_km"] * 3.0
+            84.0
+            - feature_map["dist_to_pickup_km"] * 2.8
             - feature_map["rider_active_load"] * 6.0
+            - (feature_map.get("estimated_cost_inr", 50.0) / 25.0) * 1.9
             + (feature_map["rider_trust_score"] - 0.75) * 30.0
-            + (feature_map["vehicle_type_match"] - 0.75) * 20.0,
+            + (feature_map["vehicle_type_match"] - 0.75) * 24.0,
         ),
     )
     return round(score, 2), round(eta, 1)
-
-
-def _cost_breakdown(total_km: float, eta_min: float, batched_orders: int, urgency: str) -> dict[str, float]:
-    distance_cost = round(total_km * 10.5, 2)
-    time_cost = round(eta_min * 1.4, 2)
-    lateness_penalty = round(15.0 if urgency in ("urgent", "critical") and eta_min > 30 else 0.0, 2)
-    batching_saving = round((batched_orders - 1) * 18.0 if batched_orders > 1 else 0.0, 2)
-    return {
-        "base_fare_inr": 25.0,
-        "distance_cost_inr": distance_cost,
-        "time_cost_inr": time_cost,
-        "lateness_penalty_inr": lateness_penalty,
-        "batching_saving_inr": batching_saving,
-        "total_inr": round(max(25.0, 25.0 + distance_cost + time_cost + lateness_penalty - batching_saving), 2),
-    }
 
 
 def solve_dispatch(
@@ -160,13 +119,12 @@ def solve_dispatch(
     avg_speed_kmh = max(8.0, 28.0 / (traffic_factor * weather_factor))
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    traffic_snapshot = {"ratio": traffic_factor, "source": "configured_parameter", "recorded_at": now_iso}
-    weather_snapshot = {"factor": weather_factor, "source": "configured_parameter", "recorded_at": now_iso}
+    traffic_snapshot = {"ratio": traffic_factor, "source": "configured_or_gps", "recorded_at": now_iso}
+    weather_snapshot = {"factor": weather_factor, "source": "open_meteo_or_default", "recorded_at": now_iso}
 
-    # Attempt OR-Tools pickup-and-delivery batching first when installed
     ortools_result = solve_pickup_delivery_ortools(orders, riders, traffic_factor, weather_factor)
     ortools_map = ortools_result["assignments"] if ortools_result else {}
-    solver_used = ortools_result["solver"] if ortools_result else f"ml-greedy-{model_version}"
+    solver_used = ortools_result["solver"] if ortools_result else f"ml-cost-{model_version}"
 
     state: dict[str, dict[str, Any]] = {}
     for r in riders:
@@ -185,6 +143,7 @@ def solve_dispatch(
         orders,
         key=lambda o: (
             -URGENCY_LEVEL.get(str(o.get("urgency", "normal")).lower(), 1),
+            -int(bool(o.get("is_bulky"))),
             -int(bool(o.get("temp_control"))),
             -int(bool(o.get("fragile"))),
             str(o.get("id", "")),
@@ -207,12 +166,21 @@ def solve_dispatch(
             trip_hours = (total_km / avg_speed_kmh) + 0.12
 
             rider_snapshot = {**rider, "current_cod": st["current_cod"]}
-            violations = _check_constraints(rider_snapshot, order, st["load_kg"], st["load_vol"], st["hours_used"], trip_hours)
+            violations = check_eligibility(rider_snapshot, order, st["load_kg"], st["load_vol"], st["hours_used"], trip_hours)
             if violations:
                 gates_fired.update(violations)
                 rejected.append({"rider_id": rider_id, "rider_name": rider.get("name", rider_id), "reasons": violations})
                 continue
 
+            rough_eta = (total_km / avg_speed_kmh) * 60.0 + 5.0
+            cost_bd = compute_trip_cost_breakdown(
+                rider.get("vehicle_type", "ev_scooter"),
+                total_km,
+                rough_eta,
+                batched_orders=1,
+                urgency=str(order.get("urgency", "normal")),
+                cost_override=rider,
+            )
             cod_cap = max(1.0, float(rider.get("cod_cap", 10000.0)))
             shift_lim = max(0.5, float(rider.get("shift_hours_limit", 8.0)))
             features = {
@@ -223,12 +191,14 @@ def solve_dispatch(
                 "urgency_level": float(URGENCY_LEVEL.get(str(order.get("urgency", "normal")).lower(), 1)),
                 "is_fragile": 1.0 if order.get("fragile") else 0.0,
                 "needs_cold_chain": 1.0 if order.get("temp_control") else 0.0,
+                "is_bulky": 1.0 if order.get("is_bulky") else 0.0,
+                "narrow_lane": 1.0 if order.get("narrow_lane") else 0.0,
                 "rider_trust_score": float(rider.get("trust_score", 0.85)),
                 "rider_active_load": float(st["assigned_count"]),
                 "cod_utilization": min(1.0, (st["current_cod"] + float(order.get("cod_amount", 0.0))) / cod_cap),
-                "battery_or_fuel_pct": float(rider.get("battery_pct", 85.0)) / 100.0,
                 "shift_remaining_pct": max(0.05, (shift_lim - st["hours_used"]) / shift_lim),
                 "vehicle_type_match": _vehicle_match_score(rider, order),
+                "estimated_cost_inr": float(cost_bd["total_inr"]),
             }
             ml_score, pred_eta = _predict_pair(features, artifact)
             candidates.append(
@@ -240,17 +210,18 @@ def solve_dispatch(
                     "pickup_distance_km": round(dist_to_pickup, 2),
                     "eta_minutes": max(5, int(round(pred_eta))),
                     "predicted_score": ml_score,
+                    "cost_breakdown": cost_bd,
                     "trip_hours": trip_hours,
                     "features": features,
                 }
             )
 
-        candidates.sort(key=lambda c: -c["predicted_score"])
+        # Rank by ML score descending, breaking ties by lowest operating cost!
+        candidates.sort(key=lambda c: (-c["predicted_score"], c["cost_breakdown"]["total_inr"]))
 
-        # Prefer OR-Tools winning rider if available & feasible, otherwise top ML candidate
         chosen = None
         batched_orders = 1
-        stop_sequence: list[dict[str, Any]] | None = None
+        stop_sequence = None
         if order["id"] in ortools_map:
             ot = ortools_map[order["id"]]
             chosen = next((c for c in candidates if c["rider_id"] == ot["rider_id"]), None)
@@ -269,13 +240,24 @@ def solve_dispatch(
             st["hours_used"] += chosen["trip_hours"]
             st["assigned_count"] += 1
 
-            cost_bd = _cost_breakdown(chosen["distance_km"], chosen["eta_minutes"], batched_orders, str(order.get("urgency", "normal")))
+            cost_bd = compute_trip_cost_breakdown(
+                chosen["vehicle_type"],
+                chosen["distance_km"],
+                chosen["eta_minutes"],
+                batched_orders=batched_orders,
+                urgency=str(order.get("urgency", "normal")),
+                cost_override=st["rider"],
+            )
             reason_parts = [
                 f"AI score {chosen['predicted_score']:.1f}/100",
+                f"Cost ₹{cost_bd['total_inr']:.0f} ({chosen['vehicle_type']})",
                 f"{chosen['pickup_distance_km']:.2f} km to pickup",
                 f"ETA ~{chosen['eta_minutes']} min",
-                f"trust {chosen['features']['rider_trust_score']:.2f}",
             ]
+            if order.get("is_bulky"):
+                reason_parts.append("bulky-class matched")
+            if order.get("narrow_lane"):
+                reason_parts.append("narrow-lane allowed")
             if batched_orders > 1:
                 reason_parts.append(f"OR-Tools batched ({batched_orders} orders)")
             if order.get("temp_control"):
@@ -314,9 +296,10 @@ def solve_dispatch(
                         {
                             "rider_id": c["rider_id"],
                             "rider_name": c["rider_name"],
+                            "vehicle_type": c["vehicle_type"],
+                            "estimated_cost_inr": c["cost_breakdown"]["total_inr"],
                             "predicted_score": c["predicted_score"],
                             "eta_minutes": c["eta_minutes"],
-                            "pickup_distance_km": c["pickup_distance_km"],
                         }
                         for c in candidates
                         if c["rider_id"] != chosen["rider_id"]

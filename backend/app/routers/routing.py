@@ -25,11 +25,11 @@ from app.config import get_settings
 from app.db import get_db
 from app.geo import haversine_meters
 from app.models import LocationPing
+from app.services.routing_service import fetch_routes
 
 router = APIRouter(prefix="/api/v1/routing", tags=["routing"])
 
 _CACHE: dict[str, tuple[float, Any]] = {}
-ROUTE_TTL_SEC = 300.0
 GEO_TTL_SEC = 600.0
 WEATHER_TTL_SEC = 600.0
 
@@ -115,114 +115,13 @@ async def get_alternative_routes(
     payload: RouteRequest,
     _user: AuthUser = Depends(get_current_user),
 ):
-    key = f"rt:{payload.pickup_lat:.4f},{payload.pickup_lng:.4f}->{payload.drop_lat:.4f},{payload.drop_lng:.4f}"
-    cached = _cache_get(key)
-    if cached is not None:
-        return cached
-
-    settings = get_settings()
-    routes: list[dict[str, Any]] = []
-    source = "haversine-fallback"
-    live_traffic = False
-
-    # 1. TomTom Routing with live traffic if key configured
-    if settings.tomtom_api_key:
-        try:
-            coords = f"{payload.pickup_lat},{payload.pickup_lng}:{payload.drop_lat},{payload.drop_lng}"
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                resp = await client.get(
-                    f"https://api.tomtom.com/routing/1/calculateRoute/{coords}/json",
-                    params={"key": settings.tomtom_api_key, "traffic": "true", "maxAlternatives": 2},
-                )
-                if resp.status_code == 200:
-                    data = resp.json().get("routes", [])
-                    labels = ["Fastest", "Avoid Traffic", "Shortest"]
-                    for idx, rt in enumerate(data):
-                        summary = rt.get("summary", {})
-                        pts = rt.get("legs", [{}])[0].get("points", [])
-                        polyline = [[float(p["latitude"]), float(p["longitude"])] for p in pts]
-                        travel_sec = float(summary.get("travelTimeInSeconds", 0))
-                        delay_sec = float(summary.get("trafficDelayInSeconds", 0))
-                        routes.append(
-                            {
-                                "route_id": f"tomtom-{idx}",
-                                "label": labels[idx] if idx < len(labels) else f"Option {idx + 1}",
-                                "distance_km": round(float(summary.get("lengthInMeters", 0)) / 1000.0, 2),
-                                "eta_min": max(1, int(round(travel_sec / 60.0))),
-                                "traffic_delay_min": int(round(delay_sec / 60.0)),
-                                "traffic_ratio": round(1.0 + (delay_sec / max(60.0, travel_sec - delay_sec)), 2),
-                                "live_traffic": True,
-                                "source": "tomtom-live",
-                                "polyline": polyline,
-                            }
-                        )
-                    if routes:
-                        source = "tomtom-live"
-                        live_traffic = True
-        except Exception:
-            routes = []
-
-    # 2. Free OSRM public router with alternatives=true (no live traffic)
-    if not routes:
-        try:
-            url = (
-                f"{settings.osrm_base_url}/route/v1/driving/"
-                f"{payload.pickup_lng},{payload.pickup_lat};{payload.drop_lng},{payload.drop_lat}"
-            )
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                resp = await client.get(url, params={"alternatives": "true", "overview": "full", "geometries": "geojson"})
-                if resp.status_code == 200:
-                    raw = resp.json().get("routes", [])
-                    for idx, rt in enumerate(raw[:3]):
-                        coords = rt.get("geometry", {}).get("coordinates", [])
-                        polyline = [[float(lat), float(lng)] for lng, lat in coords]
-                        dist_km = round(float(rt.get("distance", 0.0)) / 1000.0, 2)
-                        eta_min = max(1, int(round(float(rt.get("duration", 0.0)) / 60.0)))
-                        label = "Fastest" if idx == 0 else ("Shortest" if dist_km < round(raw[0].get("distance", 0) / 1000.0, 2) else f"Alternative {idx + 1}")
-                        routes.append(
-                            {
-                                "route_id": f"osrm-{idx}",
-                                "label": label,
-                                "distance_km": dist_km,
-                                "eta_min": eta_min,
-                                "traffic_delay_min": 0,
-                                "traffic_ratio": 1.0,
-                                "live_traffic": False,
-                                "source": "osrm-estimated",
-                                "polyline": polyline,
-                            }
-                        )
-                    if routes:
-                        source = "osrm-estimated"
-        except Exception:
-            routes = []
-
-    # 3. Deterministic fallback when offline
-    if not routes:
-        dist_km = round(haversine_meters(payload.pickup_lat, payload.pickup_lng, payload.drop_lat, payload.drop_lng) / 1000.0, 2)
-        eta_min = max(3, int(round((dist_km / 24.0) * 60.0)))
-        routes.append(
-            {
-                "route_id": "fallback-0",
-                "label": "Estimated (Straight Line)",
-                "distance_km": dist_km,
-                "eta_min": eta_min,
-                "traffic_delay_min": 0,
-                "traffic_ratio": 1.0,
-                "live_traffic": False,
-                "source": "haversine-fallback",
-                "polyline": [[payload.pickup_lat, payload.pickup_lng], [payload.drop_lat, payload.drop_lng]],
-            }
-        )
-
-    out = {
-        "source": source,
-        "live_traffic": live_traffic,
-        "traffic_label": "Live traffic active" if live_traffic else "Estimated, no live traffic",
-        "routes": routes,
-    }
-    _cache_set(key, out, ROUTE_TTL_SEC)
-    return out
+    return await fetch_routes(
+        pickup_lat=payload.pickup_lat,
+        pickup_lng=payload.pickup_lng,
+        drop_lat=payload.drop_lat,
+        drop_lng=payload.drop_lng,
+        alternatives=True,
+    )
 
 
 @router.get("/weather")

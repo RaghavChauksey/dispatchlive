@@ -10,6 +10,7 @@ from app.schemas import DispatchApproveRequest, DispatchSuggestRequest
 from app.services.audit import write_audit_log
 from app.services.dispatch_client import fetch_model_info, request_dispatch_suggestions
 from app.services.redis_store import location_cache
+from app.services.routing_service import compute_fastest_route
 from app.state_machine import ACTIVE_TRACKING_STATUSES
 from app.ws import ws_hub
 
@@ -43,6 +44,8 @@ async def _gather_problem(db: AsyncSession, org_id: str, order_ids: list[str] | 
             "volume_m3": o.volume_m3,
             "fragile": o.fragile,
             "temp_control": o.temp_control,
+            "is_bulky": o.is_bulky,
+            "narrow_lane": o.narrow_lane,
             "urgency": o.urgency,
             "cod_amount": o.cod_amount,
         }
@@ -65,6 +68,9 @@ async def _gather_problem(db: AsyncSession, org_id: str, order_ids: list[str] | 
                 "capacity_kg": v.capacity_kg if v else 50.0,
                 "capacity_vol": v.capacity_vol if v else 1.0,
                 "cold_chain": v.cold_chain if v else False,
+                "base_fare_inr": v.base_fare_inr if v else None,
+                "cost_per_km_inr": v.cost_per_km_inr if v else None,
+                "cost_per_min_inr": v.cost_per_min_inr if v else None,
                 "trust_score": r.trust_score,
                 "cod_cap": r.cod_cap,
                 "current_cod": r.current_cod,
@@ -91,8 +97,28 @@ async def _apply_ai_assignments(
         o = (await db.execute(select(Order).where(Order.id == s["order_id"]))).scalar_one_or_none()
         if not o or o.status != "CREATED":
             continue
+        rider = (await db.execute(select(Rider).where(Rider.id == s["rider_id"]))).scalar_one_or_none()
+        fastest_route = await compute_fastest_route(
+            pickup_lat=o.pickup_lat,
+            pickup_lng=o.pickup_lng,
+            drop_lat=o.drop_lat,
+            drop_lng=o.drop_lng,
+            rider_lat=rider.last_lat if rider else None,
+            rider_lng=rider.last_lng if rider else None,
+        )
         o.assigned_rider_id = s["rider_id"]
         o.status = "ASSIGNED"
+        o.assigned_route = fastest_route
+        s["assigned_route"] = fastest_route
+        s["route_id"] = fastest_route["route_id"]
+        s["route_summary"] = {
+            **(s.get("route_summary") or {}),
+            "distance_km": fastest_route["distance_km"],
+            "eta_min": fastest_route["eta_min"],
+            "source": fastest_route["source"],
+            "traffic_label": fastest_route["traffic_label"],
+            "includes_rider_approach": fastest_route["includes_rider_approach"],
+        }
 
         db.add(
             Assignment(
@@ -351,8 +377,17 @@ async def approve_suggestions(
         if order.status not in ("CREATED", "ASSIGNED"):
             continue
         prev = order.status
+        fastest_route = await compute_fastest_route(
+            pickup_lat=order.pickup_lat,
+            pickup_lng=order.pickup_lng,
+            drop_lat=order.drop_lat,
+            drop_lng=order.drop_lng,
+            rider_lat=rider.last_lat,
+            rider_lng=rider.last_lng,
+        )
         order.assigned_rider_id = rider.id
         order.status = "ASSIGNED"
+        order.assigned_route = fastest_route
         db.add(
             Assignment(
                 org_id=order.org_id,
@@ -384,8 +419,15 @@ async def approve_suggestions(
                 predicted_score=item.predicted_score,
                 predicted_eta_min=item.predicted_eta_min,
                 confidence=item.confidence,
-                route_id=item.route_id,
-                route_summary=item.route_summary,
+                route_id=fastest_route["route_id"],
+                route_summary={
+                    **(item.route_summary or {}),
+                    "distance_km": fastest_route["distance_km"],
+                    "eta_min": fastest_route["eta_min"],
+                    "source": fastest_route["source"],
+                    "traffic_label": fastest_route["traffic_label"],
+                    "includes_rider_approach": fastest_route["includes_rider_approach"],
+                },
                 traffic_snapshot=item.traffic_snapshot,
                 weather_snapshot=item.weather_snapshot,
                 cost_breakdown=item.cost_breakdown,
@@ -397,7 +439,7 @@ async def approve_suggestions(
                 decided_by=user.id,
             )
         )
-        approved.append({"order_id": order.id, "rider_id": rider.id})
+        approved.append({"order_id": order.id, "rider_id": rider.id, "assigned_route": fastest_route})
 
     await write_audit_log(
         db,

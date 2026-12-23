@@ -1,14 +1,14 @@
 """Pickup-and-Delivery VRP batching solver using OR-Tools when available.
 
-Enforces hard constraints (capacity, cold-chain, fragile trust, COD cap, shift
-limits, pickup-before-drop precedence, same-vehicle assignment) and minimizes
-total travel/time cost. Used by dispatch/engine.py so nearby same-direction
-orders can be batched onto a single rider (e.g. pickup1 -> pickup2 -> drop2 -> drop1).
+Shares the exact same eligibility & cost rules as manual assign and AI/ML
+dispatch via dispatch/eligibility.py (single source of truth).
 """
 from __future__ import annotations
 
 import math
 from typing import Any
+
+from eligibility import check_eligibility, get_vehicle_cost_profile
 
 try:
     from ortools.constraint_solver import pywrapcp, routing_enums_pb2  # type: ignore
@@ -27,24 +27,6 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
-def _is_pair_eligible(rider: dict[str, Any], order: dict[str, Any]) -> list[str]:
-    reasons: list[str] = []
-    if not rider.get("on_shift", False):
-        reasons.append("Rider is off shift")
-    if order.get("temp_control") and not rider.get("cold_chain", False):
-        reasons.append("No cold storage")
-    if order.get("fragile") and float(rider.get("trust_score", 0.0)) < 0.75:
-        reasons.append("Trust score below 0.75 for fragile order")
-    if float(order.get("weight_kg", 0.0)) > float(rider.get("capacity_kg", 50.0)):
-        reasons.append("Too heavy for vehicle capacity")
-    if float(order.get("volume_m3", 0.0)) > float(rider.get("capacity_vol", 1.0)):
-        reasons.append("Exceeds vehicle volume capacity")
-    cod = float(order.get("cod_amount", 0.0))
-    if cod > 0 and float(rider.get("current_cod", 0.0)) + cod > float(rider.get("cod_cap", 0.0)):
-        reasons.append("COD cap reached")
-    return reasons
-
-
 def solve_pickup_delivery_ortools(
     orders: list[dict[str, Any]],
     riders: list[dict[str, Any]],
@@ -52,11 +34,6 @@ def solve_pickup_delivery_ortools(
     weather_factor: float = 1.0,
     time_limit_seconds: int = 3,
 ) -> dict[str, Any] | None:
-    """Solve joint pickup-and-delivery batching with OR-Tools.
-
-    Returns None when OR-Tools is not installed in the current runtime so
-    dispatch/engine.py can fall back cleanly to the ML-ranked batching solver.
-    """
     if not HAS_ORTOOLS or not orders or not riders:
         return None
 
@@ -64,17 +41,13 @@ def solve_pickup_delivery_ortools(
     num_riders = len(riders)
     num_orders = len(orders)
 
-    # Nodes: [0..R-1] rider starts, [R..R+O-1] pickups, [R+O..R+2O-1] drops, [R+2O] virtual end depot
     nodes: list[tuple[float, float]] = [(float(r["lat"]), float(r["lng"])) for r in riders]
     nodes += [(float(o["pickup_lat"]), float(o["pickup_lng"])) for o in orders]
     nodes += [(float(o["drop_lat"]), float(o["drop_lng"])) for o in orders]
     depot_idx = len(nodes)
     nodes.append((0.0, 0.0))
 
-    starts = list(range(num_riders))
-    ends = [depot_idx] * num_riders
-
-    manager = pywrapcp.RoutingIndexManager(len(nodes), num_riders, starts, ends)
+    manager = pywrapcp.RoutingIndexManager(len(nodes), num_riders, list(range(num_riders)), [depot_idx] * num_riders)
     routing = pywrapcp.RoutingModel(manager)
 
     def dist_meters(from_idx: int, to_idx: int) -> int:
@@ -84,10 +57,20 @@ def solve_pickup_delivery_ortools(
             return 0
         return int(round(haversine_km(nodes[f_node][0], nodes[f_node][1], nodes[t_node][0], nodes[t_node][1]) * 1000))
 
-    transit_cb = routing.RegisterTransitCallback(dist_meters)
-    routing.SetArcCostEvaluatorOfAllVehicles(transit_cb)
+    # Per-vehicle operating cost callback (cost minimization objective!)
+    for ri, rider in enumerate(riders):
+        prof = get_vehicle_cost_profile(rider.get("vehicle_type", "ev_scooter"), rider)
+        cpk = prof["cost_per_km_inr"]
 
-    # Weight capacity dimension (grams)
+        def _make_cost_cb(cost_per_km: float):
+            def _cb(from_idx: int, to_idx: int) -> int:
+                return int(round((dist_meters(from_idx, to_idx) / 1000.0) * cost_per_km * 100))
+            return _cb
+
+        cb_idx = routing.RegisterTransitCallback(_make_cost_cb(cpk))
+        routing.SetArcCostEvaluatorOfVehicle(cb_idx, ri)
+        routing.SetFixedCostOfVehicle(int(round(prof["base_fare_inr"] * 100)), ri)
+
     def weight_demand(from_idx: int) -> int:
         node = manager.IndexToNode(from_idx)
         if num_riders <= node < num_riders + num_orders:
@@ -100,7 +83,6 @@ def solve_pickup_delivery_ortools(
     vehicle_caps = [int(round(float(r.get("capacity_kg", 50.0)) * 1000)) for r in riders]
     routing.AddDimensionWithVehicleCapacity(demand_cb, 0, vehicle_caps, True, "Weight")
 
-    # COD cap dimension (cumulative cash collected along shift)
     def cod_demand(from_idx: int) -> int:
         node = manager.IndexToNode(from_idx)
         if num_riders + num_orders <= node < num_riders + 2 * num_orders:
@@ -111,26 +93,18 @@ def solve_pickup_delivery_ortools(
     cod_caps = [max(0, int(round(float(r.get("cod_cap", 10000.0)) - float(r.get("current_cod", 0.0))))) for r in riders]
     routing.AddDimensionWithVehicleCapacity(cod_cb, 0, cod_caps, True, "COD")
 
-    # Pickup & delivery pairs + hard eligibility filtering + allow dropping infeasible orders
     dropped_penalty = 1_000_000
     for oi, order in enumerate(orders):
-        p_node = num_riders + oi
-        d_node = num_riders + num_orders + oi
-        p_idx = manager.NodeToIndex(p_node)
-        d_idx = manager.NodeToIndex(d_node)
+        p_idx = manager.NodeToIndex(num_riders + oi)
+        d_idx = manager.NodeToIndex(num_riders + num_orders + oi)
         routing.AddPickupAndDelivery(p_idx, d_idx)
         routing.solver().Add(routing.VehicleVar(p_idx) == routing.VehicleVar(d_idx))
-        routing.solver().Add(routing.NextVar(p_idx) != d_idx - 1000000)  # no-op anchor
         routing.AddDisjunction([p_idx], dropped_penalty)
         routing.AddDisjunction([d_idx], dropped_penalty)
 
-        eligible_vehicles = [ri for ri, r in enumerate(riders) if not _is_pair_eligible(r, order)]
-        if eligible_vehicles:
-            routing.SetAllowedVehiclesForIndex(eligible_vehicles, p_idx)
-            routing.SetAllowedVehiclesForIndex(eligible_vehicles, d_idx)
-        else:
-            routing.SetAllowedVehiclesForIndex([], p_idx)
-            routing.SetAllowedVehiclesForIndex([], d_idx)
+        eligible_vehicles = [ri for ri, r in enumerate(riders) if not check_eligibility(r, order)]
+        routing.SetAllowedVehiclesForIndex(eligible_vehicles, p_idx)
+        routing.SetAllowedVehiclesForIndex(eligible_vehicles, d_idx)
 
     params = pywrapcp.DefaultRoutingSearchParameters()
     params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PARALLEL_CHEAPEST_INSERTION
@@ -175,4 +149,4 @@ def solve_pickup_delivery_ortools(
                     order_assignment[oi_id]["route_eta_min"] = max(5, int(round((route_dist_m / 1000.0 / avg_speed_kmh) * 60.0 + 5)))
                     order_assignment[oi_id]["stop_sequence"] = stop_seq
 
-    return {"solver": "ortools-pdptw-v1", "assignments": order_assignment, "routes": routes}
+    return {"solver": "ortools-pdptw-cost-v2", "assignments": order_assignment, "routes": routes}
