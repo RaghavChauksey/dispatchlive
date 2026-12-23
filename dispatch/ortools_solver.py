@@ -41,6 +41,13 @@ def solve_pickup_delivery_ortools(
     num_riders = len(riders)
     num_orders = len(orders)
 
+    # Filter out orders with zero eligible riders BEFORE building the OR-Tools model
+    feasible_orders = [o for o in orders if any(not check_eligibility(r, o) for r in riders)]
+    if not feasible_orders:
+        return None
+    orders = feasible_orders
+    num_orders = len(orders)
+
     nodes: list[tuple[float, float]] = [(float(r["lat"]), float(r["lng"])) for r in riders]
     nodes += [(float(o["pickup_lat"]), float(o["pickup_lng"])) for o in orders]
     nodes += [(float(o["drop_lat"]), float(o["drop_lng"])) for o in orders]

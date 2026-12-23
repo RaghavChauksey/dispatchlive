@@ -26,13 +26,29 @@ jobs:
       - name: Run pytest suite (SQLite)
         working-directory: backend
         env:
+          PYTHONPATH: .
           DATABASE_URL: sqlite+aiosqlite:///./test_ci.db
           REDIS_ENABLED: "false"
-        run: pytest -v --cov=app
+        run: pytest -v --cov=app --ignore=tests/test_postgres_rls.py
       - name: Run Bandit SAST (fail on high severity)
         run: bandit -r backend/app dispatch -ll -iii
       - name: Run pip-audit
         run: pip-audit -r backend/requirements.txt --strict || true
+
+  solver-ortools-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dispatch + OR-Tools dependencies
+        run: pip install -r dispatch/requirements.txt pytest
+      - name: Run OR-Tools solver tests (Python 3.12)
+        working-directory: dispatch
+        env:
+          PYTHONPATH: .
+        run: pytest -v tests/test_ortools_solver.py
 
   postgres-rls-test:
     runs-on: ubuntu-latest
@@ -66,6 +82,7 @@ jobs:
       - name: Run Alembic migrations as owner
         working-directory: backend
         env:
+          PYTHONPATH: .
           DATABASE_SYNC_URL: postgresql://postgres:pw@localhost:5432/test
         run: alembic upgrade head
       - name: Create non-superuser, non-owner app_user role for RLS enforcement
@@ -82,6 +99,7 @@ jobs:
       - name: Verify Postgres Row-Level Security (no-org = 0 rows, org A cannot read org B)
         working-directory: backend
         env:
+          PYTHONPATH: .
           APP_DB_URL: postgresql://app_user:app_pw@localhost:5432/test
           ADMIN_DB_URL: postgresql://postgres:pw@localhost:5432/test
         run: pytest -v tests/test_postgres_rls.py
@@ -103,7 +121,7 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   container-scan:
-    needs: [backend-sqlite-test, postgres-rls-test, web-build-and-audit]
+    needs: [backend-sqlite-test, solver-ortools-test, postgres-rls-test, web-build-and-audit]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
