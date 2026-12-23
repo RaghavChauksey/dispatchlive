@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+DEMO_CREDENTIALS.txt
 
 # Python
 __pycache__/

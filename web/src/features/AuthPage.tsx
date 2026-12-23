@@ -335,29 +335,6 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
             <button className="btn-primary" type="submit" disabled={loading} style={{ width: "100%", marginTop: 4, minHeight: 48 }}>
               {loading ? "Checking account..." : "Continue"} {!loading && <ArrowRight size={16} />}
             </button>
-
-            <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 4 }}>
-              <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>Quick fill seeded demo accounts (password: Dispatch@123!)</div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                {[
-                  ["Admin", "admin@dispatchlive.local"],
-                  ["Delivery Boy", "rider1@dispatchlive.local"],
-                  ["Customer", "customer1@dispatchlive.local"],
-                ].map(([label, addr]) => (
-                  <button
-                    key={addr}
-                    type="button"
-                    style={{ minHeight: 34, padding: "4px 10px", fontSize: 12 }}
-                    onClick={() => {
-                      setEmail(addr);
-                      setPassword("Dispatch@123!");
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
           </form>
         ) : mode === "invite" ? (
           <form onSubmit={handleInviteRegister} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
