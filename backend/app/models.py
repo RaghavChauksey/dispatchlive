@@ -154,6 +154,9 @@ class Order(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     anomaly_flag: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    dispatch_queue_state: Mapped[str] = mapped_column(String(24), default="auto_eligible", nullable=False)  # auto_eligible | offer_pending | suggest_queue | assigned
+    manual_override: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    override_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     customer_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
     customer_tip: Mapped[float | None] = mapped_column(Float, nullable=True)
     customer_feedback: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -330,6 +333,29 @@ class DispatchDecisionLog(Base):
     feature_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     rejected_riders: Mapped[list | None] = mapped_column(JSON, nullable=True)
     decided_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class DispatchOffer(Base):
+    """Time-bound rider offer in the auto-dispatch accept/reject/timeout loop."""
+    __tablename__ = "dispatch_offers"
+    __table_args__ = (Index("ix_dispatch_offers_org_status", "org_id", "status"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organisations.id"), nullable=False, index=True)
+    order_id: Mapped[str] = mapped_column(String(36), ForeignKey("orders.id"), nullable=False, index=True)
+    rider_id: Mapped[str] = mapped_column(String(36), ForeignKey("riders.id"), nullable=False, index=True)
+    attempt_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)  # pending | accepted | rejected | expired
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    solver_used: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    predicted_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    eta_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_breakdown: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

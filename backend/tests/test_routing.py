@@ -107,5 +107,54 @@ async def test_allotment_automatically_plots_fastest_path(client, db_setup):
     auto = await client.post("/api/v1/dispatch/auto-assign", headers=disp_h, json={"order_ids": [o2["id"]]})
     assert auto.status_code == 200
     assert auto.json()["assigned_count"] == 1
+    assert auto.json()["matrix_source"] is not None
     assert auto.json()["assigned"][0]["assigned_route"]["label"] == "Fastest"
     assert len(auto.json()["assigned"][0]["assigned_route"]["polyline"]) >= 2
+
+
+@pytest.mark.asyncio
+async def test_road_matrix_cache_rounds_coordinates(monkeypatch):
+    from app.services import routing_service
+
+    routing_service.clear_matrix_cache()
+    calls = {"count": 0}
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "code": "Ok",
+                "distances": [[0.0, 2400.0], [2400.0, 0.0]],
+                "durations": [[0.0, 360.0], [360.0, 0.0]],
+            }
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, *args, **kwargs):
+            calls["count"] += 1
+            return _FakeResp()
+
+    monkeypatch.setattr(routing_service.httpx, "AsyncClient", _FakeClient)
+
+    # First call hits OSRM table API once
+    m1 = await routing_service.compute_road_matrix([(12.97161, 77.59461), (12.98001, 77.61001)])
+    assert m1["source"] == "osrm-table"
+    assert m1["cache_hit"] is False
+    assert m1["distances_km"][0][1] == 2.4
+    assert m1["durations_min"][0][1] == 6.0
+    assert calls["count"] == 1
+
+    # Second call with tiny GPS jitter inside the same 0.001 deg (~110 m) cell hits cache (0 extra HTTP calls!)
+    m2 = await routing_service.compute_road_matrix([(12.97189, 77.59489), (12.98029, 77.61029)])
+    assert m2["source"] == "osrm-table"
+    assert m2["cache_hit"] is True
+    assert calls["count"] == 1

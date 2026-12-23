@@ -50,6 +50,7 @@ class SuggestRequest(BaseModel):
     riders: list[DispatchRider] = Field(default_factory=list)
     traffic_factor: float = 1.0
     weather_factor: float = 1.0
+    road_matrix: dict | None = None
 
 
 @app.get("/healthz")
@@ -70,4 +71,5 @@ def suggest(payload: SuggestRequest) -> dict:
         riders=[r.model_dump() for r in payload.riders],
         traffic_factor=payload.traffic_factor,
         weather_factor=payload.weather_factor,
+        road_matrix=payload.road_matrix,
     )

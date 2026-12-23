@@ -19,11 +19,18 @@ def _local_fallback(
     riders: list[dict[str, Any]],
     traffic_factor: float,
     weather_factor: float,
+    road_matrix: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     _ensure_dispatch_path()
     from engine import solve_dispatch  # type: ignore
 
-    return solve_dispatch(orders=orders, riders=riders, traffic_factor=traffic_factor, weather_factor=weather_factor)
+    return solve_dispatch(
+        orders=orders,
+        riders=riders,
+        traffic_factor=traffic_factor,
+        weather_factor=weather_factor,
+        road_matrix=road_matrix,
+    )
 
 
 async def fetch_model_info() -> dict[str, Any]:
@@ -46,13 +53,15 @@ async def request_dispatch_suggestions(
     riders: list[dict[str, Any]],
     traffic_factor: float = 1.0,
     weather_factor: float = 1.0,
+    road_matrix: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
-    payload = {
+    payload: dict[str, Any] = {
         "orders": orders,
         "riders": riders,
         "traffic_factor": traffic_factor,
         "weather_factor": weather_factor,
+        "road_matrix": road_matrix,
     }
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -61,4 +70,4 @@ async def request_dispatch_suggestions(
                 return resp.json()
     except Exception:
         pass
-    return _local_fallback(orders, riders, traffic_factor, weather_factor)
+    return _local_fallback(orders, riders, traffic_factor, weather_factor, road_matrix=road_matrix)

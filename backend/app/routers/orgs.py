@@ -11,6 +11,7 @@ from app.rbac import ROLES, assert_same_org, require_permission
 from app.schemas import CodDepositRequest, OrgCreate, OrgSettingsUpdate, RiderApplicationCreate, RiderShiftRequest, RoleChangeRequest, UserCreate, VehicleCreate
 from app.security import encrypt_pii, hash_password, mask_phone, decrypt_pii
 from app.services.audit import write_audit_log
+from app.services.auto_dispatch import set_org_auto_paused
 
 router = APIRouter(prefix="/api/v1", tags=["orgs-admin"])
 
@@ -108,6 +109,7 @@ async def update_org_settings(
         ip_address=request.client.host if request.client else None,
     )
     await db.commit()
+    set_org_auto_paused(org.id, not (org.auto_assign_enabled and org.dispatch_mode == "ai_auto"))
     return {"id": org.id, **after}
 
 

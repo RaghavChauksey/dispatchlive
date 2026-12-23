@@ -1,16 +1,24 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthUser, get_current_user
 from app.db import get_db
-from app.models import Assignment, AssignmentOutcome, DispatchDecisionLog, Order, Organisation, Rider, StatusEvent, User, Vehicle
+from app.models import Assignment, AssignmentOutcome, DispatchDecisionLog, DispatchOffer, Order, Organisation, Rider, StatusEvent, User, Vehicle
 from app.rbac import assert_same_org, require_permission
-from app.schemas import DispatchApproveRequest, DispatchSuggestRequest
+from app.schemas import DispatchApproveRequest, DispatchOfferRejectRequest, DispatchPauseRequest, DispatchSuggestRequest
 from app.services.audit import write_audit_log
+from app.services.auto_dispatch import (
+    is_org_auto_paused,
+    reoffer_order_now,
+    run_auto_dispatch_tick,
+    set_org_auto_paused,
+)
 from app.services.dispatch_client import fetch_model_info, request_dispatch_suggestions
 from app.services.redis_store import location_cache
-from app.services.routing_service import compute_fastest_route
+from app.services.routing_service import compute_fastest_route, compute_road_matrix
 from app.state_machine import ACTIVE_TRACKING_STATUSES
 from app.ws import ws_hub
 
@@ -189,7 +197,9 @@ async def _apply_ai_assignments(
                 order_id=u["order_id"],
                 rider_id=None,
                 mode="ai_unassigned",
+                solver_used=u.get("solver_used") or result.get("solver_used") or result.get("solver"),
                 model_version=model_version,
+                safety_gates_fired=u.get("safety_gates_fired"),
                 reason=u.get("explanation"),
                 rejected_riders=u.get("rejected_riders"),
                 decided_by=actor.id,
@@ -251,6 +261,13 @@ async def list_dispatch_logs(
     ]
 
 
+def _matrix_points(engine_riders: list[dict], engine_orders: list[dict]) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = [(float(r["lat"]), float(r["lng"])) for r in engine_riders]
+    pts += [(float(o["pickup_lat"]), float(o["pickup_lng"])) for o in engine_orders]
+    pts += [(float(o["drop_lat"]), float(o["drop_lng"])) for o in engine_orders]
+    return pts
+
+
 @router.post("/suggest")
 async def suggest_dispatch(
     payload: DispatchSuggestRequest,
@@ -260,11 +277,13 @@ async def suggest_dispatch(
 ):
     require_permission(user.role, "dispatch:suggest")
     engine_orders, engine_riders = await _gather_problem(db, user.org_id, payload.order_ids)
+    road_matrix = await compute_road_matrix(_matrix_points(engine_riders, engine_orders))
     result = await request_dispatch_suggestions(
         orders=engine_orders,
         riders=engine_riders,
         traffic_factor=payload.traffic_factor,
         weather_factor=payload.weather_factor,
+        road_matrix=road_matrix,
     )
 
     org = (await db.execute(select(Organisation).where(Organisation.id == user.org_id))).scalar_one_or_none()
@@ -288,6 +307,8 @@ async def suggest_dispatch(
         action="dispatch.suggest",
         resource_type="dispatch",
         after_state={
+            "solver_used": result.get("solver_used") or result.get("solver"),
+            "fallback_reason": result.get("fallback_reason"),
             "model_version": result.get("model_version"),
             "order_count": len(engine_orders),
             "rider_count": len(engine_riders),
@@ -322,11 +343,13 @@ async def auto_assign_orders(
     """Automatically allot pending orders using the trained AI/ML model and log every decision."""
     require_permission(user.role, "dispatch:suggest")
     engine_orders, engine_riders = await _gather_problem(db, user.org_id, payload.order_ids)
+    road_matrix = await compute_road_matrix(_matrix_points(engine_riders, engine_orders))
     result = await request_dispatch_suggestions(
         orders=engine_orders,
         riders=engine_riders,
         traffic_factor=payload.traffic_factor,
         weather_factor=payload.weather_factor,
+        road_matrix=road_matrix,
     )
     applied = await _apply_ai_assignments(
         db,
@@ -350,6 +373,11 @@ async def auto_assign_orders(
             )
     return {
         "mode": "ai_auto",
+        "solver": result.get("solver"),
+        "solver_used": result.get("solver_used") or result.get("solver"),
+        "fallback_reason": result.get("fallback_reason"),
+        "matrix_source": result.get("matrix_source"),
+        "matrix_cache_hit": result.get("matrix_cache_hit"),
         "model_version": result.get("model_version"),
         "ml_loaded": result.get("ml_loaded", False),
         "assigned_count": len(applied),
@@ -480,3 +508,279 @@ async def list_assignment_outcomes(
         }
         for o in rows
     ]
+
+
+@router.post("/pause")
+async def pause_or_resume_auto_dispatch(
+    payload: DispatchPauseRequest,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Instantly pause or resume auto-dispatch (< 2s effective via in-memory abort flag + persisted org flag)."""
+    require_permission(user.role, "orgs:settings")
+    # Flip in-memory flag FIRST so any in-flight tick stops before its next write
+    set_org_auto_paused(user.org_id, payload.paused)
+    org = (await db.execute(select(Organisation).where(Organisation.id == user.org_id))).scalar_one_or_none()
+    if not org:
+        raise HTTPException(status_code=404, detail="Organisation not found")
+    org.auto_assign_enabled = not payload.paused
+    org.dispatch_mode = "ai_suggest" if payload.paused else "ai_auto"
+    await write_audit_log(
+        db,
+        org_id=org.id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="dispatch.pause" if payload.paused else "dispatch.resume",
+        resource_type="organisation",
+        resource_id=org.id,
+        after_state={"paused": payload.paused, "auto_assign_enabled": org.auto_assign_enabled, "dispatch_mode": org.dispatch_mode},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {
+        "org_id": org.id,
+        "paused": is_org_auto_paused(org.id),
+        "auto_assign_enabled": org.auto_assign_enabled,
+        "dispatch_mode": org.dispatch_mode,
+    }
+
+
+@router.post("/tick")
+async def trigger_auto_dispatch_tick(
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run one single-leader auto-dispatch sweep on demand (expires timed-out offers & issues new ones)."""
+    require_permission(user.role, "dispatch:suggest")
+    return await run_auto_dispatch_tick(db, org_id=user.org_id)
+
+
+@router.get("/suggest-queue")
+async def list_suggest_queue(
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List CREATED orders held in the Suggest queue due to safety gates or exhausted rider offers."""
+    require_permission(user.role, "dispatch:suggest")
+    stmt = (
+        select(Order)
+        .where(Order.org_id == user.org_id, Order.status == "CREATED", Order.dispatch_queue_state == "suggest_queue")
+        .order_by(Order.created_at.asc())
+    )
+    orders = list((await db.execute(stmt)).scalars().all())
+    out = []
+    for o in orders:
+        last_log = (
+            await db.execute(
+                select(DispatchDecisionLog)
+                .where(DispatchDecisionLog.order_id == o.id, DispatchDecisionLog.mode == "ai_suggest_gate")
+                .order_by(DispatchDecisionLog.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        out.append(
+            {
+                "order_id": o.id,
+                "external_ref": o.external_ref,
+                "urgency": o.urgency,
+                "gates": last_log.safety_gates_fired if last_log else [],
+                "reason": last_log.reason if last_log else "Awaiting dispatcher review",
+                "confidence": last_log.confidence if last_log else None,
+                "suggested_rider_id": last_log.rider_id if last_log else None,
+                "created_at": o.created_at.isoformat(),
+            }
+        )
+    return out
+
+
+@router.get("/offers")
+async def list_dispatch_offers(
+    status: str | None = Query(default=None),
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(DispatchOffer)
+    if user.role == "rider":
+        if not user.rider_id:
+            return []
+        stmt = stmt.where(DispatchOffer.org_id == user.org_id, DispatchOffer.rider_id == user.rider_id)
+    else:
+        require_permission(user.role, "dispatch:suggest")
+        if user.role != "super_admin":
+            stmt = stmt.where(DispatchOffer.org_id == user.org_id)
+    if status:
+        stmt = stmt.where(DispatchOffer.status == status)
+    rows = (await db.execute(stmt.order_by(DispatchOffer.created_at.desc()).limit(200))).scalars().all()
+    return [
+        {
+            "id": r.id,
+            "order_id": r.order_id,
+            "rider_id": r.rider_id,
+            "attempt_number": r.attempt_number,
+            "status": r.status,
+            "reject_reason": r.reject_reason,
+            "solver_used": r.solver_used,
+            "model_version": r.model_version,
+            "predicted_score": r.predicted_score,
+            "confidence": r.confidence,
+            "eta_minutes": r.eta_minutes,
+            "expires_at": r.expires_at.isoformat(),
+            "decided_at": r.decided_at.isoformat() if r.decided_at else None,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/offers/{offer_id}/accept")
+async def accept_dispatch_offer(
+    offer_id: str,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    offer = (await db.execute(select(DispatchOffer).where(DispatchOffer.id == offer_id))).scalar_one_or_none()
+    if not offer:
+        raise HTTPException(status_code=404, detail="Offer not found")
+    assert_same_org(user.role, user.org_id, offer.org_id)
+    if user.role == "rider" and offer.rider_id != user.rider_id:
+        raise HTTPException(status_code=403, detail="Not your offer")
+    elif user.role not in ("rider", "admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    now = datetime.now(timezone.utc)
+    if offer.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Offer is already '{offer.status}'")
+    exp = offer.expires_at if offer.expires_at.tzinfo else offer.expires_at.replace(tzinfo=timezone.utc)
+    if now > exp:
+        offer.status = "expired"
+        offer.decided_at = now
+        await db.commit()
+        raise HTTPException(status_code=409, detail="Offer window expired")
+
+    order = (await db.execute(select(Order).where(Order.id == offer.order_id))).scalar_one_or_none()
+    if not order or order.status != "CREATED":
+        raise HTTPException(status_code=409, detail="Order is no longer available")
+    rider = (await db.execute(select(Rider).where(Rider.id == offer.rider_id))).scalar_one_or_none()
+    fastest_route = await compute_fastest_route(
+        pickup_lat=order.pickup_lat,
+        pickup_lng=order.pickup_lng,
+        drop_lat=order.drop_lat,
+        drop_lng=order.drop_lng,
+        rider_lat=rider.last_lat if rider else None,
+        rider_lng=rider.last_lng if rider else None,
+    )
+
+    offer.status = "accepted"
+    offer.decided_at = now
+    order.assigned_rider_id = offer.rider_id
+    order.status = "ASSIGNED"
+    order.assigned_route = fastest_route
+    order.dispatch_queue_state = "assigned"
+
+    db.add(
+        Assignment(
+            org_id=order.org_id,
+            order_id=order.id,
+            rider_id=offer.rider_id,
+            assigned_by=user.id,
+            reason=f"auto-dispatch offer #{offer.attempt_number} accepted",
+        )
+    )
+    db.add(
+        StatusEvent(
+            org_id=order.org_id,
+            order_id=order.id,
+            from_status="CREATED",
+            to_status="ASSIGNED",
+            actor_id=user.id,
+            reason=f"rider accepted offer #{offer.attempt_number}",
+        )
+    )
+    db.add(
+        DispatchDecisionLog(
+            org_id=order.org_id,
+            order_id=order.id,
+            rider_id=offer.rider_id,
+            mode="ai_auto",
+            solver_used=offer.solver_used,
+            model_version=offer.model_version,
+            predicted_score=offer.predicted_score,
+            predicted_eta_min=offer.eta_minutes,
+            confidence=offer.confidence,
+            route_id=fastest_route["route_id"],
+            route_summary={
+                "distance_km": fastest_route["distance_km"],
+                "eta_min": fastest_route["eta_min"],
+                "source": fastest_route["source"],
+            },
+            cost_breakdown=offer.cost_breakdown,
+            reason=f"Rider accepted auto-dispatch offer #{offer.attempt_number}",
+            decided_by=user.id,
+        )
+    )
+    await write_audit_log(
+        db,
+        org_id=order.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="dispatch.offer.accept",
+        resource_type="dispatch_offer",
+        resource_id=offer.id,
+        after_state={"order_id": order.id, "rider_id": offer.rider_id, "status": "accepted"},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    await ws_hub.broadcast_order_event(
+        order.org_id,
+        order.id,
+        offer.rider_id,
+        order.customer_id,
+        {"order_id": order.id, "status": "ASSIGNED", "rider_id": offer.rider_id, "assigned_route": fastest_route},
+    )
+    return {"offer_id": offer.id, "status": "accepted", "order_id": order.id, "assigned_route": fastest_route}
+
+
+@router.post("/offers/{offer_id}/reject")
+async def reject_dispatch_offer(
+    offer_id: str,
+    payload: DispatchOfferRejectRequest,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    offer = (await db.execute(select(DispatchOffer).where(DispatchOffer.id == offer_id))).scalar_one_or_none()
+    if not offer:
+        raise HTTPException(status_code=404, detail="Offer not found")
+    assert_same_org(user.role, user.org_id, offer.org_id)
+    if user.role == "rider" and offer.rider_id != user.rider_id:
+        raise HTTPException(status_code=403, detail="Not your offer")
+    elif user.role not in ("rider", "admin", "super_admin"):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if offer.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Offer is already '{offer.status}'")
+
+    now = datetime.now(timezone.utc)
+    offer.status = "rejected"
+    offer.decided_at = now
+    offer.reject_reason = payload.reason or "rider_declined"
+    order = (await db.execute(select(Order).where(Order.id == offer.order_id))).scalar_one_or_none()
+    reoffer_result: dict | None = None
+    if order and order.status == "CREATED":
+        order.dispatch_queue_state = "auto_eligible"
+        await db.flush()
+        reoffer_result = await reoffer_order_now(db, offer.org_id, order)
+
+    await write_audit_log(
+        db,
+        org_id=offer.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="dispatch.offer.reject",
+        resource_type="dispatch_offer",
+        resource_id=offer.id,
+        after_state={"order_id": offer.order_id, "rider_id": offer.rider_id, "reason": offer.reject_reason, "reoffer": reoffer_result},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {"offer_id": offer.id, "status": "rejected", "reoffer": reoffer_result}
