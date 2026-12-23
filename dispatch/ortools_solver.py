@@ -110,8 +110,11 @@ def solve_pickup_delivery_ortools(
         routing.AddDisjunction([d_idx], dropped_penalty)
 
         eligible_vehicles = [ri for ri, r in enumerate(riders) if not check_eligibility(r, order)]
-        routing.SetAllowedVehiclesForIndex(eligible_vehicles, p_idx)
-        routing.SetAllowedVehiclesForIndex(eligible_vehicles, d_idx)
+        # Include -1 so OR-Tools can still drop an order via AddDisjunction if fleet capacity/COD is full.
+        # Uses VehicleVar.SetValues because ortools 9.15+ Swig rejects list/tuple in SetAllowedVehiclesForIndex.
+        allowed_values = list(eligible_vehicles) + [-1]
+        routing.VehicleVar(p_idx).SetValues(allowed_values)
+        routing.VehicleVar(d_idx).SetValues(allowed_values)
 
     params = pywrapcp.DefaultRoutingSearchParameters()
     params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PARALLEL_CHEAPEST_INSERTION
