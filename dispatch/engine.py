@@ -1,4 +1,9 @@
-"""Pickup-and-delivery dispatch engine combining shared rules, OR-Tools batching, and ML scoring."""
+"""Pickup-and-delivery dispatch engine: OR-Tools primary solver + labelled greedy fallback.
+
+All hard constraints and operating costs come from dispatch/eligibility.py (single source of truth).
+ML predictions enrich scoring/ETA features and break ties; OR-Tools makes the primary routing
+and assignment decision whenever available. Greedy only runs as an explicitly labelled fallback.
+"""
 from __future__ import annotations
 
 import json
@@ -10,8 +15,8 @@ from typing import Any
 import joblib
 import numpy as np
 
-from eligibility import check_eligibility, compute_trip_cost_breakdown
-from ortools_solver import HAS_ORTOOLS, solve_pickup_delivery_ortools
+from eligibility import check_eligibility, compute_trip_cost_breakdown, scale_travel_time_for_vehicle
+from ortools_solver import HAS_ORTOOLS, ORTOOLS_SOLVER_NAME, _valid_road_matrix, solve_pickup_delivery_ortools
 
 MODEL_DIR = Path(__file__).resolve().parent / "model"
 MODEL_PATH = MODEL_DIR / "rider_ranker.joblib"
@@ -52,6 +57,7 @@ def get_model_info() -> dict[str, Any]:
     }
     base["loaded"] = artifact is not None
     base["ortools_available"] = HAS_ORTOOLS
+    base["primary_solver"] = ORTOOLS_SOLVER_NAME if HAS_ORTOOLS else f"greedy-fallback-{base['version']}"
     base["warning"] = "Synthetic training metrics validate the pipeline only — NOT real-world accuracy."
     return base
 
@@ -106,12 +112,101 @@ def _predict_pair(feature_map: dict[str, float], artifact: dict[str, Any] | None
     return round(score, 2), round(eta, 1)
 
 
+def _evaluate_candidate(
+    rider: dict[str, Any],
+    order: dict[str, Any],
+    lat: float,
+    lng: float,
+    load_kg: float,
+    load_vol: float,
+    current_cod: float,
+    hours_used: float,
+    assigned_count: int,
+    traffic_factor: float,
+    weather_factor: float,
+    avg_speed_kmh: float,
+    artifact: dict[str, Any] | None,
+    road_dist_to_pickup_km: float | None = None,
+    road_pickup_to_drop_km: float | None = None,
+    road_base_min_to_pickup: float | None = None,
+    road_base_min_pickup_to_drop: float | None = None,
+    includes_live_traffic: bool = False,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    dist_to_pickup = road_dist_to_pickup_km if road_dist_to_pickup_km is not None else haversine_km(lat, lng, float(order["pickup_lat"]), float(order["pickup_lng"]))
+    pickup_to_drop = road_pickup_to_drop_km if road_pickup_to_drop_km is not None else haversine_km(float(order["pickup_lat"]), float(order["pickup_lng"]), float(order["drop_lat"]), float(order["drop_lng"]))
+    total_km = dist_to_pickup + pickup_to_drop
+    vtype = str(rider.get("vehicle_type", "ev_scooter"))
+
+    if road_base_min_to_pickup is not None and road_base_min_pickup_to_drop is not None:
+        base_min = road_base_min_to_pickup + road_base_min_pickup_to_drop
+    else:
+        base_min = (total_km / 28.0) * 60.0
+    scaled_eta_min = scale_travel_time_for_vehicle(
+        base_min,
+        vtype,
+        traffic_factor=traffic_factor,
+        weather_factor=weather_factor,
+        includes_live_traffic=includes_live_traffic,
+    )
+    trip_hours = (scaled_eta_min / 60.0) + 0.12
+
+    rider_snapshot = {**rider, "current_cod": current_cod}
+    violations = check_eligibility(rider_snapshot, order, load_kg, load_vol, hours_used, trip_hours)
+    if violations:
+        return None, violations
+
+    rough_eta = scaled_eta_min + 5.0
+    cost_bd = compute_trip_cost_breakdown(
+        rider.get("vehicle_type", "ev_scooter"),
+        total_km,
+        rough_eta,
+        batched_orders=1,
+        urgency=str(order.get("urgency", "normal")),
+        cost_override=rider,
+    )
+    cod_cap = max(1.0, float(rider.get("cod_cap", 10000.0)))
+    shift_lim = max(0.5, float(rider.get("shift_hours_limit", 8.0)))
+    features = {
+        "dist_to_pickup_km": round(dist_to_pickup, 3),
+        "pickup_to_drop_km": round(pickup_to_drop, 3),
+        "traffic_factor": traffic_factor,
+        "weather_factor": weather_factor,
+        "urgency_level": float(URGENCY_LEVEL.get(str(order.get("urgency", "normal")).lower(), 1)),
+        "is_fragile": 1.0 if order.get("fragile") else 0.0,
+        "needs_cold_chain": 1.0 if order.get("temp_control") else 0.0,
+        "is_bulky": 1.0 if order.get("is_bulky") else 0.0,
+        "narrow_lane": 1.0 if order.get("narrow_lane") else 0.0,
+        "rider_trust_score": float(rider.get("trust_score", 0.85)),
+        "rider_active_load": float(assigned_count),
+        "cod_utilization": min(1.0, (current_cod + float(order.get("cod_amount", 0.0))) / cod_cap),
+        "shift_remaining_pct": max(0.05, (shift_lim - hours_used) / shift_lim),
+        "vehicle_type_match": _vehicle_match_score(rider, order),
+        "estimated_cost_inr": float(cost_bd["total_inr"]),
+    }
+    ml_score, pred_eta = _predict_pair(features, artifact)
+    return {
+        "rider_id": rider["id"],
+        "rider_name": rider.get("name", rider["id"]),
+        "vehicle_type": rider.get("vehicle_type", "ev_scooter"),
+        "distance_km": round(total_km, 2),
+        "pickup_distance_km": round(dist_to_pickup, 2),
+        "eta_minutes": max(5, int(round(pred_eta))),
+        "predicted_score": ml_score,
+        "cost_breakdown": cost_bd,
+        "trip_hours": trip_hours,
+        "features": features,
+    }, []
+
+
 def solve_dispatch(
     orders: list[dict[str, Any]],
     riders: list[dict[str, Any]],
     traffic_factor: float = 1.0,
     weather_factor: float = 1.0,
+    force_greedy: bool = False,
+    road_matrix: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Solve order dispatch with OR-Tools as primary path and greedy only as labelled fallback."""
     artifact, _meta = _load_model()
     model_version = artifact["version"] if artifact else "heuristic-fallback-v1"
     traffic_factor = max(0.5, float(traffic_factor))
@@ -119,12 +214,50 @@ def solve_dispatch(
     avg_speed_kmh = max(8.0, 28.0 / (traffic_factor * weather_factor))
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    traffic_snapshot = {"ratio": traffic_factor, "source": "configured_or_gps", "recorded_at": now_iso}
+    expected_n = len(riders) + 2 * len(orders)
+    use_matrix = _valid_road_matrix(road_matrix, expected_n)
+    matrix_source = str(road_matrix.get("source", "road-matrix")) if use_matrix and road_matrix else "haversine-fallback"
+    matrix_live_traffic = bool(road_matrix.get("includes_live_traffic", False)) if use_matrix and road_matrix else False
+    matrix_cache_hit = bool(road_matrix.get("cache_hit", False)) if use_matrix and road_matrix else False
+    if use_matrix and road_matrix and matrix_live_traffic and traffic_factor <= 1.0:
+        traffic_factor = max(1.0, float(road_matrix.get("avg_traffic_ratio", 1.0)))
+
+    rider_idx_map = {r["id"]: i for i, r in enumerate(riders)}
+    order_idx_map = {o["id"]: i for i, o in enumerate(orders)}
+
+    traffic_snapshot = {
+        "ratio": traffic_factor,
+        "source": matrix_source,
+        "includes_live_traffic": matrix_live_traffic,
+        "matrix_cache_hit": matrix_cache_hit,
+        "recorded_at": now_iso,
+    }
     weather_snapshot = {"factor": weather_factor, "source": "open_meteo_or_default", "recorded_at": now_iso}
 
-    ortools_result = solve_pickup_delivery_ortools(orders, riders, traffic_factor, weather_factor)
-    ortools_map = ortools_result["assignments"] if ortools_result else {}
-    solver_used = ortools_result["solver"] if ortools_result else f"ml-cost-{model_version}"
+    ortools_result: dict[str, Any] | None = None
+    fallback_reason: str | None = None
+    if force_greedy:
+        fallback_reason = "greedy_forced_for_comparison"
+    elif not HAS_ORTOOLS:
+        fallback_reason = "ortools_unavailable"
+    elif orders and riders:
+        try:
+            ortools_result = solve_pickup_delivery_ortools(
+                orders,
+                riders,
+                traffic_factor,
+                weather_factor,
+                road_matrix=road_matrix if use_matrix else None,
+            )
+            if ortools_result is None:
+                fallback_reason = "ortools_returned_no_solution"
+        except Exception as exc:
+            ortools_result = None
+            fallback_reason = f"ortools_error:{type(exc).__name__}"
+
+    use_ortools = ortools_result is not None
+    ortools_map = ortools_result["assignments"] if use_ortools else {}
+    solver_used = ortools_result["solver"] if use_ortools else f"greedy-fallback-{model_version}"
 
     state: dict[str, dict[str, Any]] = {}
     for r in riders:
@@ -160,100 +293,109 @@ def solve_dispatch(
 
         for rider_id, st in state.items():
             rider = st["rider"]
-            dist_to_pickup = haversine_km(st["lat"], st["lng"], order["pickup_lat"], order["pickup_lng"])
-            pickup_to_drop = haversine_km(order["pickup_lat"], order["pickup_lng"], order["drop_lat"], order["drop_lng"])
-            total_km = dist_to_pickup + pickup_to_drop
-            trip_hours = (total_km / avg_speed_kmh) + 0.12
+            # For OR-Tools primary path, evaluate against the rider's initial state so
+            # valid P1->D1->P2->D2 routes aren't falsely rejected by greedy cumulative load.
+            if use_ortools:
+                eval_lat, eval_lng = float(rider.get("lat", 12.9716)), float(rider.get("lng", 77.5946))
+                eval_load_kg = float(rider.get("current_load_kg", 0.0))
+                eval_load_vol = float(rider.get("current_load_vol", 0.0))
+                eval_cod = float(rider.get("current_cod", 0.0))
+                eval_hours = float(rider.get("hours_used", 0.0))
+                eval_cnt = int(rider.get("active_orders", 0))
+            else:
+                eval_lat, eval_lng = st["lat"], st["lng"]
+                eval_load_kg, eval_load_vol = st["load_kg"], st["load_vol"]
+                eval_cod, eval_hours, eval_cnt = st["current_cod"], st["hours_used"], st["assigned_count"]
 
-            rider_snapshot = {**rider, "current_cod": st["current_cod"]}
-            violations = check_eligibility(rider_snapshot, order, st["load_kg"], st["load_vol"], st["hours_used"], trip_hours)
+            # Pass real road matrix distances & free-flow durations when available (for rider's initial position)
+            rd_p = rd_d = rt_p = rt_d = None
+            if use_matrix and road_matrix and eval_lat == float(rider.get("lat", 12.9716)) and eval_lng == float(rider.get("lng", 77.5946)):
+                ri_m = rider_idx_map[rider_id]
+                oi_m = order_idx_map[order["id"]]
+                p_m = len(riders) + oi_m
+                d_m = len(riders) + len(orders) + oi_m
+                rd_p = float(road_matrix["distances_km"][ri_m][p_m])
+                rd_d = float(road_matrix["distances_km"][p_m][d_m])
+                rt_p = float(road_matrix["durations_min"][ri_m][p_m])
+                rt_d = float(road_matrix["durations_min"][p_m][d_m])
+
+            cand, violations = _evaluate_candidate(
+                rider,
+                order,
+                eval_lat,
+                eval_lng,
+                eval_load_kg,
+                eval_load_vol,
+                eval_cod,
+                eval_hours,
+                eval_cnt,
+                traffic_factor,
+                weather_factor,
+                avg_speed_kmh,
+                artifact,
+                road_dist_to_pickup_km=rd_p,
+                road_pickup_to_drop_km=rd_d,
+                road_base_min_to_pickup=rt_p,
+                road_base_min_pickup_to_drop=rt_d,
+                includes_live_traffic=matrix_live_traffic,
+            )
             if violations:
                 gates_fired.update(violations)
                 rejected.append({"rider_id": rider_id, "rider_name": rider.get("name", rider_id), "reasons": violations})
-                continue
+            elif cand is not None:
+                candidates.append(cand)
 
-            rough_eta = (total_km / avg_speed_kmh) * 60.0 + 5.0
-            cost_bd = compute_trip_cost_breakdown(
-                rider.get("vehicle_type", "ev_scooter"),
-                total_km,
-                rough_eta,
-                batched_orders=1,
-                urgency=str(order.get("urgency", "normal")),
-                cost_override=rider,
-            )
-            cod_cap = max(1.0, float(rider.get("cod_cap", 10000.0)))
-            shift_lim = max(0.5, float(rider.get("shift_hours_limit", 8.0)))
-            features = {
-                "dist_to_pickup_km": round(dist_to_pickup, 3),
-                "pickup_to_drop_km": round(pickup_to_drop, 3),
-                "traffic_factor": traffic_factor,
-                "weather_factor": weather_factor,
-                "urgency_level": float(URGENCY_LEVEL.get(str(order.get("urgency", "normal")).lower(), 1)),
-                "is_fragile": 1.0 if order.get("fragile") else 0.0,
-                "needs_cold_chain": 1.0 if order.get("temp_control") else 0.0,
-                "is_bulky": 1.0 if order.get("is_bulky") else 0.0,
-                "narrow_lane": 1.0 if order.get("narrow_lane") else 0.0,
-                "rider_trust_score": float(rider.get("trust_score", 0.85)),
-                "rider_active_load": float(st["assigned_count"]),
-                "cod_utilization": min(1.0, (st["current_cod"] + float(order.get("cod_amount", 0.0))) / cod_cap),
-                "shift_remaining_pct": max(0.05, (shift_lim - st["hours_used"]) / shift_lim),
-                "vehicle_type_match": _vehicle_match_score(rider, order),
-                "estimated_cost_inr": float(cost_bd["total_inr"]),
-            }
-            ml_score, pred_eta = _predict_pair(features, artifact)
-            candidates.append(
-                {
-                    "rider_id": rider_id,
-                    "rider_name": rider.get("name", rider_id),
-                    "vehicle_type": rider.get("vehicle_type", "ev_scooter"),
-                    "distance_km": round(total_km, 2),
-                    "pickup_distance_km": round(dist_to_pickup, 2),
-                    "eta_minutes": max(5, int(round(pred_eta))),
-                    "predicted_score": ml_score,
-                    "cost_breakdown": cost_bd,
-                    "trip_hours": trip_hours,
-                    "features": features,
-                }
-            )
-
-        # Rank by ML score descending, breaking ties by lowest operating cost!
         candidates.sort(key=lambda c: (-c["predicted_score"], c["cost_breakdown"]["total_inr"]))
 
         chosen = None
         batched_orders = 1
         stop_sequence = None
-        if order["id"] in ortools_map:
-            ot = ortools_map[order["id"]]
-            chosen = next((c for c in candidates if c["rider_id"] == ot["rider_id"]), None)
-            batched_orders = ot.get("batched_orders", 1)
-            stop_sequence = ot.get("stop_sequence")
-        if chosen is None and candidates:
+        route_eta_override: int | None = None
+        route_km_override: float | None = None
+
+        if use_ortools:
+            # OR-Tools is authoritative: NEVER silently fall back to greedy when OR-Tools drops an order.
+            if order["id"] in ortools_map:
+                ot = ortools_map[order["id"]]
+                chosen = next((c for c in candidates if c["rider_id"] == ot["rider_id"]), None)
+                batched_orders = ot.get("batched_orders", 1)
+                stop_sequence = ot.get("stop_sequence")
+                route_eta_override = ot.get("route_eta_min")
+                route_km_override = ot.get("route_km")
+        elif candidates:
+            # Explicit labelled greedy fallback (only when OR-Tools is unavailable, errored, or forced off)
             chosen = candidates[0]
 
         if chosen is not None:
             st = state[chosen["rider_id"]]
-            st["lat"] = float(order["drop_lat"])
-            st["lng"] = float(order["drop_lng"])
-            st["load_kg"] += float(order.get("weight_kg", 0.0))
-            st["load_vol"] += float(order.get("volume_m3", 0.0))
-            st["current_cod"] += float(order.get("cod_amount", 0.0))
-            st["hours_used"] += chosen["trip_hours"]
-            st["assigned_count"] += 1
+            if not use_ortools:
+                st["lat"] = float(order["drop_lat"])
+                st["lng"] = float(order["drop_lng"])
+                st["load_kg"] += float(order.get("weight_kg", 0.0))
+                st["load_vol"] += float(order.get("volume_m3", 0.0))
+                st["current_cod"] += float(order.get("cod_amount", 0.0))
+                st["hours_used"] += chosen["trip_hours"]
+                st["assigned_count"] += 1
 
+            eff_eta = int(route_eta_override) if route_eta_override is not None else chosen["eta_minutes"]
+            eff_km = float(route_km_override) if (route_km_override is not None and batched_orders == 1) else chosen["distance_km"]
             cost_bd = compute_trip_cost_breakdown(
                 chosen["vehicle_type"],
-                chosen["distance_km"],
-                chosen["eta_minutes"],
+                eff_km,
+                eff_eta,
                 batched_orders=batched_orders,
                 urgency=str(order.get("urgency", "normal")),
                 cost_override=st["rider"],
             )
             reason_parts = [
+                f"Solver {solver_used}",
                 f"AI score {chosen['predicted_score']:.1f}/100",
                 f"Cost ₹{cost_bd['total_inr']:.0f} ({chosen['vehicle_type']})",
                 f"{chosen['pickup_distance_km']:.2f} km to pickup",
-                f"ETA ~{chosen['eta_minutes']} min",
+                f"ETA ~{eff_eta} min",
             ]
+            if fallback_reason:
+                reason_parts.append(f"fallback={fallback_reason}")
             if order.get("is_bulky"):
                 reason_parts.append("bulky-class matched")
             if order.get("narrow_lane"):
@@ -271,21 +413,24 @@ def solve_dispatch(
                     "rider_id": chosen["rider_id"],
                     "rider_name": chosen["rider_name"],
                     "vehicle_type": chosen["vehicle_type"],
-                    "distance_km": chosen["distance_km"],
+                    "distance_km": round(eff_km, 2),
                     "pickup_distance_km": chosen["pickup_distance_km"],
-                    "eta_minutes": chosen["eta_minutes"],
+                    "eta_minutes": eff_eta,
                     "predicted_score": chosen["predicted_score"],
                     "confidence": round(min(0.99, max(0.3, chosen["predicted_score"] / 100.0)), 3),
                     "estimated_cost_inr": cost_bd["total_inr"],
                     "cost_breakdown": cost_bd,
                     "solver_used": solver_used,
+                    "fallback_reason": fallback_reason,
                     "model_version": model_version,
-                    "route_id": f"haversine-{order['id'][:6]}",
+                    "route_id": f"{matrix_source}-{order['id'][:6]}",
                     "route_summary": {
-                        "distance_km": chosen["distance_km"],
-                        "eta_min": chosen["eta_minutes"],
+                        "distance_km": round(eff_km, 2),
+                        "eta_min": eff_eta,
                         "batched_orders": batched_orders,
                         "stop_sequence": stop_sequence,
+                        "matrix_source": matrix_source,
+                        "matrix_cache_hit": matrix_cache_hit,
                     },
                     "traffic_snapshot": traffic_snapshot,
                     "weather_snapshot": weather_snapshot,
@@ -308,20 +453,33 @@ def solve_dispatch(
                 }
             )
         else:
-            reason_list = sorted(gates_fired) if gates_fired else ["No on-shift riders available"]
+            if use_ortools and candidates:
+                reason_list = ["OR-Tools dropped order due to fleet capacity/COD/shift limits"]
+                explanation = "Could not assign (OR-Tools): fleet capacity, COD cap, or shift limit reached"
+            else:
+                reason_list = sorted(gates_fired) if gates_fired else ["No on-shift riders available"]
+                explanation = "Could not assign: " + ", ".join(reason_list)
             unassigned.append(
                 {
                     "order_id": order["id"],
+                    "solver_used": solver_used,
+                    "fallback_reason": fallback_reason,
                     "reasons": reason_list,
                     "safety_gates_fired": reason_list,
                     "rejected_riders": rejected,
-                    "explanation": "Could not assign: " + ", ".join(reason_list),
+                    "explanation": explanation,
                 }
             )
 
     return {
         "solver": solver_used,
+        "solver_used": solver_used,
+        "fallback_reason": fallback_reason,
+        "matrix_source": matrix_source,
+        "matrix_cache_hit": matrix_cache_hit,
+        "includes_live_traffic": matrix_live_traffic,
         "ortools_available": HAS_ORTOOLS,
+        "routes": ortools_result["routes"] if use_ortools else {},
         "model_version": model_version,
         "ml_loaded": artifact is not None,
         "traffic_factor": traffic_factor,

@@ -39,7 +39,7 @@ import {
   RiderRecord,
 } from "../data/types";
 import { AvatarWithPresenceDot, KpiTile, StatusChip } from "../ui/components";
-import { MapView, RouteOption, TrafficHotspot } from "../ui/MapView";
+import { getRiderColor, MapView, RouteOption, TrafficHotspot } from "../ui/MapView";
 
 interface Props {
   userName: string;
@@ -122,6 +122,7 @@ export function AdminApp({
   const [suggestModal, setSuggestModal] = useState<DispatchSuggestResponse | null>(null);
   const [selectedLog, setSelectedLog] = useState<DispatchLogRecord | null>(null);
   const [focusedMapOrder, setFocusedMapOrder] = useState<OrderRecord | null>(null);
+  const [selectedMapRiderId, setSelectedMapRiderId] = useState<string | null>(null);
   const [logModeFilter, setLogModeFilter] = useState("all");
   const [createOpen, setCreateOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -429,6 +430,9 @@ export function AdminApp({
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
                   <h3 style={{ margin: 0 }}>Live Fleet, Traffic &amp; Hotspots</h3>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <span className="chip" style={{ background: trafficTileUrl ? "rgba(22,163,74,0.14)" : "rgba(217,119,6,0.14)", color: trafficTileUrl ? "#16a34a" : "#d97706", fontSize: 11 }}>
+                      {trafficTileUrl ? "TomTom Live Traffic" : "OSRM Roads (no live traffic key)"}
+                    </span>
                     <button className={showHotspots ? "btn-primary" : undefined} style={{ minHeight: 34, padding: "4px 10px", fontSize: 12 }} onClick={() => setShowHotspots((v) => !v)}>
                       Traffic Overlay: {showHotspots ? "ON" : "OFF"}
                     </button>
@@ -448,14 +452,62 @@ export function AdminApp({
                   hotspots={hotspots}
                   showHotspots={showHotspots}
                   trafficTileUrl={trafficTileUrl}
+                  riderIds={riders.map((r) => r.id)}
+                  selectedRiderId={selectedMapRiderId}
+                  riderNames={Object.fromEntries(riders.map((r) => [r.id, r.name]))}
+                  onSelectRider={(rid) => {
+                    setFocusedMapOrder(null);
+                    setSelectedMapRiderId((cur) => (cur === rid ? null : rid));
+                  }}
+                  onSelectOrder={(o) => setFocusedMapOrder(o)}
                   height={500}
                 />
                 {focusedMapOrder?.assigned_route && (
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
                     <span className="chip" style={{ background: "var(--primary-soft)", color: "var(--primary)", fontSize: 11 }}>
-                      Showing {focusedMapOrder.external_ref} fastest route • {focusedMapOrder.assigned_route.distance_km} km • ~{focusedMapOrder.assigned_route.eta_min} min
+                      Showing {focusedMapOrder.external_ref} fastest route • {focusedMapOrder.assigned_route.distance_km} km • ~{focusedMapOrder.assigned_route.eta_min} min • {focusedMapOrder.assigned_route.live_traffic ? "TomTom live traffic" : "OSRM free-flow"}
                     </span>
                     <button style={{ minHeight: 30, padding: "4px 8px", fontSize: 11 }} onClick={() => setFocusedMapOrder(null)}>Clear route</button>
+                  </div>
+                )}
+                {riders.length > 0 && (
+                  <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)", marginRight: 4 }}>Riders &amp; Paths:</span>
+                    <button
+                      style={{ minHeight: 26, padding: "2px 8px", fontSize: 11, fontWeight: selectedMapRiderId ? 500 : 700 }}
+                      onClick={() => { setSelectedMapRiderId(null); setFocusedMapOrder(null); }}
+                    >
+                      All
+                    </button>
+                    {riders.map((r) => {
+                      const c = getRiderColor(r.id, riders.map((x) => x.id));
+                      const activeCount = orders.filter((o) => o.assigned_rider_id === r.id && !["DELIVERED", "CANCELLED"].includes(o.status) && o.assigned_route).length;
+                      const sel = selectedMapRiderId === r.id;
+                      return (
+                        <button
+                          key={r.id}
+                          style={{
+                            minHeight: 26,
+                            padding: "2px 8px",
+                            fontSize: 11,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                            borderColor: sel ? c : undefined,
+                            background: sel ? `${c}22` : undefined,
+                            fontWeight: sel ? 700 : 500,
+                          }}
+                          onClick={() => {
+                            setFocusedMapOrder(null);
+                            setSelectedMapRiderId((cur) => (cur === r.id ? null : r.id));
+                          }}
+                        >
+                          <span style={{ width: 9, height: 9, borderRadius: "50%", background: c, display: "inline-block" }} />
+                          <span>{r.name}</span>
+                          {activeCount > 0 && <span style={{ color: "var(--muted)" }}>({activeCount})</span>}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>

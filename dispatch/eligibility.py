@@ -38,6 +38,58 @@ VEHICLE_COST_TABLE: dict[str, dict[str, float]] = {
 BULKY_VEHICLE_TYPES = {"tempo", "tata_ace", "mini_truck", "van", "refrigerated_van"}
 NARROW_LANE_ALLOWED_TYPES = {"bicycle", "ev_scooter", "cargo_bike", "bike", "motorbike"}
 
+# Per-vehicle road-time scaling:
+# - traffic_sensitivity: how much extra congestion delay affects this vehicle (bikes < cars < vans/trucks)
+# - rain_sensitivity: how much precipitation slows this vehicle (open 2-wheelers > enclosed vans/cars)
+# - free_flow_time_factor: baseline multiplier relative to a typical urban car duration (1.0)
+VEHICLE_TIME_SCALING: dict[str, dict[str, float]] = {
+    "bicycle":          {"free_flow_time_factor": 1.35, "traffic_sensitivity": 0.20, "rain_sensitivity": 0.85},
+    "ev_scooter":       {"free_flow_time_factor": 1.00, "traffic_sensitivity": 0.45, "rain_sensitivity": 0.75},
+    "cargo_bike":       {"free_flow_time_factor": 1.05, "traffic_sensitivity": 0.50, "rain_sensitivity": 0.80},
+    "bike":             {"free_flow_time_factor": 0.96, "traffic_sensitivity": 0.45, "rain_sensitivity": 0.75},
+    "motorbike":        {"free_flow_time_factor": 0.94, "traffic_sensitivity": 0.45, "rain_sensitivity": 0.75},
+    "car":              {"free_flow_time_factor": 1.00, "traffic_sensitivity": 1.00, "rain_sensitivity": 0.50},
+    "tempo":            {"free_flow_time_factor": 1.12, "traffic_sensitivity": 1.15, "rain_sensitivity": 0.42},
+    "tata_ace":         {"free_flow_time_factor": 1.20, "traffic_sensitivity": 1.25, "rain_sensitivity": 0.38},
+    "mini_truck":       {"free_flow_time_factor": 1.22, "traffic_sensitivity": 1.30, "rain_sensitivity": 0.38},
+    "van":              {"free_flow_time_factor": 1.12, "traffic_sensitivity": 1.20, "rain_sensitivity": 0.36},
+    "refrigerated_van": {"free_flow_time_factor": 1.16, "traffic_sensitivity": 1.25, "rain_sensitivity": 0.35},
+}
+
+
+def get_vehicle_time_scaling(vehicle_type: str) -> dict[str, float]:
+    vt = str(vehicle_type or "ev_scooter").lower()
+    return dict(VEHICLE_TIME_SCALING.get(vt, VEHICLE_TIME_SCALING["ev_scooter"]))
+
+
+def scale_travel_time_for_vehicle(
+    base_duration_min: float,
+    vehicle_type: str,
+    traffic_factor: float = 1.0,
+    weather_factor: float = 1.0,
+    includes_live_traffic: bool = False,
+) -> float:
+    """Scale a road-matrix duration (minutes) for vehicle class, traffic, and rain.
+
+    Bikes/scooters lose significantly less time in traffic than cars, tempos, and vans.
+    If ``includes_live_traffic`` is True (e.g. TomTom live matrix), traffic is adjusted
+    *relative* to a car baseline (1.0) instead of multiplying the delay twice.
+    """
+    sc = get_vehicle_time_scaling(vehicle_type)
+    tf = max(1.0, float(traffic_factor))
+    wf = max(1.0, float(weather_factor))
+
+    if includes_live_traffic:
+        # Base duration already contains car-level live traffic `tf`.
+        # Re-scale to this vehicle's traffic sensitivity without double-counting.
+        car_delay = max(0.0, tf - 1.0)
+        eff_traffic = (1.0 + car_delay * sc["traffic_sensitivity"]) / tf
+    else:
+        eff_traffic = 1.0 + (tf - 1.0) * sc["traffic_sensitivity"]
+
+    eff_rain = 1.0 + (wf - 1.0) * sc["rain_sensitivity"]
+    return max(0.0, float(base_duration_min) * sc["free_flow_time_factor"] * eff_traffic * eff_rain)
+
 
 def get_vehicle_cost_profile(vehicle_type: str, override: dict[str, Any] | None = None) -> dict[str, float]:
     vt = str(vehicle_type or "ev_scooter").lower()

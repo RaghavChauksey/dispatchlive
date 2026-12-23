@@ -87,5 +87,19 @@ class ConnectionHub:
         for d in dead:
             self.unregister(d)
 
+    async def broadcast_to_org_admins(self, org_id: str, event: dict[str, Any]) -> None:
+        dead: list[WSClient] = []
+        message = {"type": "dispatch_alert", "data": event}
+        for c in list(self._clients):
+            authorized = (c.role == "super_admin") or (c.org_id == org_id and c.role in ("admin", "dispatcher", "auditor"))
+            if not authorized:
+                continue
+            try:
+                await c.websocket.send_json(message)
+            except Exception:
+                dead.append(c)
+        for d in dead:
+            self.unregister(d)
+
 
 ws_hub = ConnectionHub()

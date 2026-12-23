@@ -15,6 +15,7 @@ from app.db import AsyncSessionLocal, get_db, init_db
 from app.models import Order, Rider, User
 from app.routers import audit, auth, dispatch, locations, notifications, orders, orgs, privacy, reports, routing
 from app.security import rate_limiter
+from app.services.auto_dispatch import start_auto_dispatch_loop, stop_auto_dispatch_loop
 from app.services.redis_store import location_cache
 from app.state_machine import ACTIVE_TRACKING_STATUSES
 from app.ws import WSClient, ws_hub
@@ -30,7 +31,11 @@ async def lifespan(_app: FastAPI):
     settings.validate_production_secrets()
     await init_db()
     await location_cache.connect()
-    yield
+    start_auto_dispatch_loop()
+    try:
+        yield
+    finally:
+        await stop_auto_dispatch_loop()
 
 
 app = FastAPI(

@@ -23,6 +23,7 @@ from app.schemas import (
 )
 from app.security import decrypt_pii, encrypt_pii, hash_password, mask_phone, verify_password
 from app.services.audit import write_audit_log
+from app.services.auto_dispatch import schedule_instant_dispatch
 from app.services.notifications import send_notification
 from app.services.routing_service import compute_fastest_route
 from app.services.storage import generate_pod_upload_url
@@ -77,6 +78,9 @@ def _serialize_order(o: Order, role: str, include_otp: str | None = None) -> dic
         "notes": o.notes,
         "failure_reason": o.failure_reason,
         "anomaly_flag": o.anomaly_flag,
+        "dispatch_queue_state": o.dispatch_queue_state,
+        "manual_override": o.manual_override,
+        "override_reason": o.override_reason,
         "late_alert": late,
         "sla_due_at": o.sla_due_at.isoformat() if o.sla_due_at else None,
         "eta_minutes": (o.assigned_route.get("eta_min") if isinstance(o.assigned_route, dict) and o.assigned_route.get("eta_min") else estimate_eta_minutes(o.pickup_lat, o.pickup_lng, o.drop_lat, o.drop_lng)),
@@ -217,6 +221,8 @@ async def create_order(
     )
     await db.commit()
     await db.refresh(order)
+    if str(order.urgency).lower() == "instant":
+        schedule_instant_dispatch(order.org_id, order.id)
     return _serialize_order(order, user.role, include_otp=otp_plain)
 
 
@@ -308,7 +314,21 @@ async def assign_order(
         raise HTTPException(status_code=404, detail="Rider not found")
     assert_same_org(user.role, order.org_id, rider.org_id)
 
-    if not is_valid_transition(order.status, "ASSIGNED"):
+    is_override = bool(payload.override) or (order.status in ("ASSIGNED", "ACCEPTED") and order.assigned_rider_id is not None)
+    clean_override_reason = (payload.override_reason or payload.reason or "").strip()
+
+    if is_override:
+        if user.role not in ("admin", "super_admin"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Manual override is restricted to admin and super_admin roles",
+            )
+        if not clean_override_reason:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Manual override requires a non-empty reason",
+            )
+    elif not is_valid_transition(order.status, "ASSIGNED"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot assign order in status '{order.status}'",
@@ -337,7 +357,7 @@ async def assign_order(
         "cod_amount": order.cod_amount,
     }
     violations = check_eligibility(rider_ctx, order_ctx)
-    if violations:
+    if violations and not is_override:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Rider ineligible for this order: " + "; ".join(violations),
@@ -367,7 +387,13 @@ async def assign_order(
     order.assigned_rider_id = rider.id
     order.status = "ASSIGNED"
     order.assigned_route = fastest_route
+    order.dispatch_queue_state = "assigned"
+    if is_override:
+        order.manual_override = True
+        order.override_reason = clean_override_reason
+        order.anomaly_flag = True
 
+    decision_mode = "manual_override" if is_override else "manual"
     db.add(
         Assignment(
             org_id=order.org_id,
@@ -375,7 +401,7 @@ async def assign_order(
             rider_id=rider.id,
             assigned_by=user.id,
             status="active",
-            reason=payload.reason or "manual assignment",
+            reason=clean_override_reason if is_override else (payload.reason or "manual assignment"),
         )
     )
     db.add(
@@ -384,8 +410,8 @@ async def assign_order(
             order_id=order.id,
             rider_id=rider.id,
             chosen_vehicle_type=rider_ctx["vehicle_type"],
-            mode="manual",
-            solver_used="manual",
+            mode=decision_mode,
+            solver_used=decision_mode,
             model_version=None,
             predicted_score=None,
             predicted_eta_min=fastest_route["eta_min"],
@@ -398,7 +424,9 @@ async def assign_order(
                 "includes_rider_approach": fastest_route["includes_rider_approach"],
             },
             cost_breakdown=cost_bd,
-            reason=payload.reason or "Manual allotment by admin/dispatcher",
+            safety_gates_fired=(violations if violations else (["admin_override"] if is_override else None)),
+            override_reason=(clean_override_reason if is_override else None),
+            reason=clean_override_reason if is_override else (payload.reason or "Manual allotment by admin/dispatcher"),
             decided_by=user.id,
         )
     )
@@ -427,11 +455,17 @@ async def assign_order(
         org_id=order.org_id,
         actor_id=user.id,
         actor_role=user.role,
-        action="order.assign",
+        action="order.manual_override" if is_override else "order.assign",
         resource_type="order",
         resource_id=order.id,
         before_state={"status": prev_status, "rider_id": prev_rider},
-        after_state={"status": "ASSIGNED", "rider_id": rider.id},
+        after_state={
+            "status": "ASSIGNED",
+            "rider_id": rider.id,
+            "manual_override": is_override,
+            "override_reason": clean_override_reason if is_override else None,
+            "violations_overridden": violations if (is_override and violations) else [],
+        },
         ip_address=request.client.host if request.client else None,
     )
     await db.commit()

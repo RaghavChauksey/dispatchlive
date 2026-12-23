@@ -55,6 +55,14 @@ class Settings(BaseSettings):
     tomtom_api_key: str = ""
     osrm_base_url: str = "https://router.project-osrm.org"
 
+    # Auto-dispatch loop settings
+    auto_dispatch_enabled: bool = False
+    auto_dispatch_interval_seconds: int = 25
+    auto_dispatch_confidence_threshold: float = 0.55
+    auto_dispatch_min_deadline_margin_min: float = 5.0
+    auto_dispatch_offer_window_seconds: int = 30
+    auto_dispatch_max_offer_attempts: int = 3
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

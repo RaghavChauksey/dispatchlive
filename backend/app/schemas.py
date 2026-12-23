@@ -155,6 +155,16 @@ class OrderUpdate(BaseModel):
 class AssignOrderRequest(BaseModel):
     rider_id: str
     reason: str | None = None
+    override: bool = False
+    override_reason: str | None = None
+
+
+class DispatchOfferRejectRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class DispatchPauseRequest(BaseModel):
+    paused: bool
 
 
 class StatusTransitionRequest(BaseModel):

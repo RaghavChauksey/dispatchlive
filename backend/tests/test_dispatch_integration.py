@@ -95,6 +95,10 @@ async def test_dispatch_ml_suggest_auto_assign_manual_and_logs(client, db_setup)
     assert auto.status_code == 200
     adata = auto.json()
     assert adata["mode"] == "ai_auto"
+    assert adata["solver_used"] is not None
+    assert adata["matrix_source"] is not None
+    if sdata.get("ortools_available"):
+        assert adata["solver_used"] == "ortools-pdptw-cost-v2"
     assert adata["assigned_count"] == 1
     assert adata["assigned"][0]["order_id"] == o1["id"]
 
@@ -103,12 +107,14 @@ async def test_dispatch_ml_suggest_auto_assign_manual_and_logs(client, db_setup)
     modes = {l["mode"] for l in logs}
     assert {"manual", "ai_auto", "ai_unassigned"}.issubset(modes)
     ai_entry = next(l for l in logs if l["mode"] == "ai_auto")
+    un_entry = next(l for l in logs if l["mode"] == "ai_unassigned")
     assert ai_entry["model_version"] == "hgb-dispatch-v3.0-1m"
     assert ai_entry["predicted_score"] is not None
     assert ai_entry["feature_snapshot"] is not None
     assert ai_entry["cost_breakdown"] is not None
     assert ai_entry["chosen_vehicle_type"] is not None
     assert ai_entry["solver_used"] is not None
+    assert un_entry["solver_used"] is not None
 
     # Deliver o1 and verify append-only assignment_outcomes row is created automatically
     r1_h = await login_as(client, db_setup["emails"]["rider1"], device_uid="r1-out")
