@@ -29,7 +29,12 @@ jobs:
           PYTHONPATH: .
           DATABASE_URL: sqlite+aiosqlite:///./test_ci.db
           REDIS_ENABLED: "false"
-        run: pytest -v --cov=app --ignore=tests/test_postgres_rls.py
+        run: |
+          set -o pipefail
+          pytest -v --cov=app --ignore=tests/test_postgres_rls.py 2>&1 | tee /tmp/pytest_sqlite.log || {
+            echo "::error::$(tail -n 25 /tmp/pytest_sqlite.log | tr '\n' ' ')"
+            exit 1
+          }
       - name: Run Bandit SAST (fail on high severity)
         run: bandit -r backend/app dispatch -ll -iii
       - name: Run pip-audit
@@ -84,7 +89,12 @@ jobs:
         env:
           PYTHONPATH: .
           DATABASE_SYNC_URL: postgresql://postgres:pw@localhost:5432/test
-        run: alembic upgrade head
+        run: |
+          set -o pipefail
+          alembic upgrade head 2>&1 | tee /tmp/alembic.log || {
+            echo "::error::$(tail -n 25 /tmp/alembic.log | tr '\n' ' ')"
+            exit 1
+          }
       - name: Create non-superuser, non-owner app_user role for RLS enforcement
         env:
           PGPASSWORD: pw
