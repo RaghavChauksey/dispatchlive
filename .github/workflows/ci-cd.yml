@@ -88,7 +88,7 @@ jobs:
         working-directory: backend
         env:
           PYTHONPATH: .
-          DATABASE_SYNC_URL: postgresql://postgres:pw@localhost:5432/test
+          DATABASE_SYNC_URL: postgresql+psycopg2://postgres:pw@localhost:5432/test
         run: |
           set -o pipefail
           alembic upgrade head 2>&1 | tee /tmp/alembic.log || {
@@ -112,7 +112,12 @@ jobs:
           PYTHONPATH: .
           APP_DB_URL: postgresql://app_user:app_pw@localhost:5432/test
           ADMIN_DB_URL: postgresql://postgres:pw@localhost:5432/test
-        run: pytest -v tests/test_postgres_rls.py
+        run: |
+          set -o pipefail
+          pytest -v tests/test_postgres_rls.py 2>&1 | tee /tmp/rls.log || {
+            echo "::error::$(tail -n 25 /tmp/rls.log | tr '\n' ' ')"
+            exit 1
+          }
 
   web-build-and-audit:
     runs-on: ubuntu-latest

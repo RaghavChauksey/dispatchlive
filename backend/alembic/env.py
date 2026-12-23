@@ -16,6 +16,8 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 sync_url = os.getenv("DATABASE_SYNC_URL") or config.get_main_option("sqlalchemy.url")
+if sync_url and sync_url.startswith("postgresql://"):
+    sync_url = sync_url.replace("postgresql://", "postgresql+psycopg2://", 1)
 config.set_main_option("sqlalchemy.url", sync_url)
 
 target_metadata = Base.metadata
