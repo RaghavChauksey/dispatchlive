@@ -28,11 +28,11 @@ COMPLETED (LIVE & VERIFIED)
     Python <3.13 / Docker) + enriched dispatch_decision_logs + append-only
     assignment_outcomes table (Alembic 0004_enriched_dispatch_logs.py)
 
-[x] Step 3: Real road routing, alternative routes, geocoding, live weather
-    & congestion hotspots (backend/app/routers/routing.py, MapView.tsx,
+[x] Step 3 (scaffolding): Road routing, alternative routes, geocoding, live weather
+    & rider-GPS hotspots (backend/app/routers/routing.py, MapView.tsx,
     CustomerApp route selector, AdminApp Top 5 Congested Zones & live weather)
-    - Uses TomTom live traffic when TOMTOM_API_KEY is set; free OSRM +
-      Nominatim + Open-Meteo + rider-GPS-derived hotspots out of the box!
+    - Uses free OSRM ("Estimated, no live traffic") + Nominatim + Open-Meteo +
+      GPS-speed hotspots right now. External live road traffic NOT active yet!
     - Smoothly gliding rider markers (~900ms interpolation)
 
 ----------------------------------------------------------------
@@ -62,6 +62,13 @@ ON HOLD (PER USER REQUEST — DO NEXT WHEN READY)
 ----------------------------------------------------------------
 OTHER REMAINING PARTS (NOT DONE YET)
 ----------------------------------------------------------------
+[ ] REAL LIVE TRAFFIC (External provider — NOT active yet!)
+    - Sign up & configure TOMTOM_API_KEY in backend/.env (or server Secrets Manager)
+    - Verify TomTom Routing (`traffic=true`) returns live traffic_delay_min & traffic_ratio
+    - Verify TomTom live traffic flow raster tiles (green/amber/red corridors) over OSM
+      (check current TomTom tile overlay terms & free-tier quota before going public)
+    - Add TomTom Traffic Incidents API (roadblocks/accidents/heavy jams) on the live map
+    - Verify grid-sampled provider flow hotspots match real "where traffic is heaviest"
 [ ] Confirm GitHub Actions `postgres-rls-test` job passes on real PostGIS
 [ ] Real S3 photo PUT upload in RiderApp (currently calls upload-url endpoint to get
     s3_key; needs actual fetch(upload_url, {method: "PUT", body: photoFile}) when
