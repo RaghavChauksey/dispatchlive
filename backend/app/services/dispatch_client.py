@@ -1,11 +1,17 @@
-"""Client for internal AI/ML dispatch optimization microservice with local solver fallback."""
+"""Client for internal AI/ML dispatch optimization microservice with fast local OR-Tools fallback."""
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from app.config import get_settings
+
+# Circuit breaker: avoid paying a 3-5s Windows TCP connect-refused delay on every call
+# when running single-process without a separate microservice on port 8001.
+_REMOTE_DOWN_UNTIL: float = 0.0
+_REMOTE_RETRY_SEC: float = 30.0
 
 
 def _ensure_dispatch_path() -> None:
@@ -34,14 +40,16 @@ def _local_fallback(
 
 
 async def fetch_model_info() -> dict[str, Any]:
+    global _REMOTE_DOWN_UNTIL
     settings = get_settings()
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{settings.dispatch_engine_url}/model-info")
-            if resp.status_code == 200:
-                return resp.json()
-    except Exception:
-        pass
+    if time.monotonic() >= _REMOTE_DOWN_UNTIL:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=0.35)) as client:
+                resp = await client.get(f"{settings.dispatch_engine_url}/model-info")
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            _REMOTE_DOWN_UNTIL = time.monotonic() + _REMOTE_RETRY_SEC
     _ensure_dispatch_path()
     from engine import get_model_info  # type: ignore
 
@@ -55,6 +63,7 @@ async def request_dispatch_suggestions(
     weather_factor: float = 1.0,
     road_matrix: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    global _REMOTE_DOWN_UNTIL
     settings = get_settings()
     payload: dict[str, Any] = {
         "orders": orders,
@@ -63,11 +72,12 @@ async def request_dispatch_suggestions(
         "weather_factor": weather_factor,
         "road_matrix": road_matrix,
     }
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(f"{settings.dispatch_engine_url}/suggest", json=payload)
-            if resp.status_code == 200:
-                return resp.json()
-    except Exception:
-        pass
+    if time.monotonic() >= _REMOTE_DOWN_UNTIL:
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=0.35)) as client:
+                resp = await client.post(f"{settings.dispatch_engine_url}/suggest", json=payload)
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            _REMOTE_DOWN_UNTIL = time.monotonic() + _REMOTE_RETRY_SEC
     return _local_fallback(orders, riders, traffic_factor, weather_factor, road_matrix=road_matrix)

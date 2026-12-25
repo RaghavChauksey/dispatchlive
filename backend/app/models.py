@@ -150,6 +150,8 @@ class Order(Base):
     urgency: Mapped[str] = mapped_column(String(20), default="normal", nullable=False)
     cod_amount: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     cod_collected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    estimated_price_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_breakdown: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     otp_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

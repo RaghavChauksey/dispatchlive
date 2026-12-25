@@ -116,6 +116,20 @@ class OrderItemIn(BaseModel):
     weight_kg: float = Field(gt=0, default=0.5)
 
 
+class OrderQuoteRequest(BaseModel):
+    pickup_lat: float = Field(ge=-90, le=90)
+    pickup_lng: float = Field(ge=-180, le=180)
+    drop_lat: float = Field(ge=-90, le=90)
+    drop_lng: float = Field(ge=-180, le=180)
+    weight_kg: float = Field(gt=0, default=1.0)
+    volume_m3: float = Field(gt=0, default=0.01)
+    fragile: bool = False
+    temp_control: bool = False
+    is_bulky: bool = False
+    narrow_lane: bool = False
+    urgency: str = "normal"
+
+
 class OrderCreate(BaseModel):
     external_ref: str | None = None
     customer_id: str | None = None

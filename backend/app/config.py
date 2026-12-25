@@ -53,6 +53,8 @@ class Settings(BaseSettings):
 
     # Routing & Traffic (optional TomTom API key; falls back to free OSRM + Open-Meteo + GPS hotspots)
     tomtom_api_key: str = ""
+    # Optional separate referrer-restricted TomTom key strictly for browser raster traffic tiles
+    tomtom_tile_api_key: str = ""
     osrm_base_url: str = "https://router.project-osrm.org"
 
     # Auto-dispatch loop settings

@@ -134,6 +134,50 @@ async def _alert_dispatchers(db: AsyncSession, org_id: str, order: Order, event_
     )
 
 
+async def compute_active_rider_loads(db: AsyncSession, org_id: str) -> dict[str, dict[str, float]]:
+    """Compute real ongoing active_orders, load_kg, load_vol, and hours_used per rider from active orders."""
+    now = datetime.now(timezone.utc)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    active_load_statuses = tuple(ACTIVE_TRACKING_STATUSES) + ("ASSIGNED",)
+    rows = (
+        await db.execute(
+            select(
+                Order.assigned_rider_id,
+                Order.weight_kg,
+                Order.volume_m3,
+                Order.created_at,
+                Order.updated_at,
+            ).where(Order.org_id == org_id, Order.status.in_(active_load_statuses))
+        )
+    ).all()
+
+    stats: dict[str, dict[str, Any]] = {}
+    for rid, w_kg, vol_m3, created_at, _updated_at in rows:
+        if not rid:
+            continue
+        st = stats.setdefault(rid, {"active_orders": 0, "current_load_kg": 0.0, "current_load_vol": 0.0, "earliest_at": None})
+        st["active_orders"] += 1
+        st["current_load_kg"] += float(w_kg or 0.0)
+        st["current_load_vol"] += float(vol_m3 or 0.0)
+        if created_at is not None:
+            cat = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+            if cat >= day_start and (st["earliest_at"] is None or cat < st["earliest_at"]):
+                st["earliest_at"] = cat
+
+    out: dict[str, dict[str, float]] = {}
+    for rid, st in stats.items():
+        hours = 0.0
+        if st["earliest_at"] is not None:
+            hours = max(0.0, (now - st["earliest_at"]).total_seconds() / 3600.0)
+        out[rid] = {
+            "active_orders": int(st["active_orders"]),
+            "current_load_kg": round(st["current_load_kg"], 2),
+            "current_load_vol": round(st["current_load_vol"], 3),
+            "hours_used": round(hours, 2),
+        }
+    return out
+
+
 async def _gather_org_problem(
     db: AsyncSession,
     org_id: str,
@@ -144,13 +188,7 @@ async def _gather_org_problem(
     if exclude_rider_ids:
         riders = [r for r in riders if r.id not in exclude_rider_ids]
     cached = await location_cache.get_org_positions(org_id)
-
-    active_counts_res = await db.execute(
-        select(Order.assigned_rider_id, func.count(Order.id))
-        .where(Order.org_id == org_id, Order.status.in_(ACTIVE_TRACKING_STATUSES))
-        .group_by(Order.assigned_rider_id)
-    )
-    active_counts = {row[0]: int(row[1]) for row in active_counts_res.all() if row[0]}
+    rider_loads = await compute_active_rider_loads(db, org_id)
 
     engine_orders = [
         {
@@ -193,7 +231,10 @@ async def _gather_org_problem(
                 "cod_cap": r.cod_cap,
                 "current_cod": r.current_cod,
                 "shift_hours_limit": r.shift_hours_limit,
-                "active_orders": active_counts.get(r.id, 0),
+                "active_orders": int((rider_loads.get(r.id) or {}).get("active_orders", 0)),
+                "current_load_kg": float((rider_loads.get(r.id) or {}).get("current_load_kg", 0.0)),
+                "current_load_vol": float((rider_loads.get(r.id) or {}).get("current_load_vol", 0.0)),
+                "hours_used": float((rider_loads.get(r.id) or {}).get("hours_used", 0.0)),
             }
         )
     return engine_orders, engine_riders
