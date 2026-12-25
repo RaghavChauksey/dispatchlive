@@ -23,6 +23,9 @@ from app.ws import WSClient, ws_hub
 settings = get_settings()
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
+# Prevent httpx/httpcore INFO logs from printing full URLs (which include ?key=...)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("dispatchlive")
 
 
