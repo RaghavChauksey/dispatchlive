@@ -146,14 +146,14 @@ jobs:
           docker build -t dispatchlive-dispatch:${{ github.sha }} ./dispatch
           docker build -t dispatchlive-web:${{ github.sha }} ./web
       - name: Scan images with Trivy (fail on HIGH/CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: dispatchlive-api:${{ github.sha }}
           severity: HIGH,CRITICAL
           exit-code: "1"
 
   deploy-dev:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && vars.ENABLE_AWS_DEPLOY == 'true'
     needs: [container-scan]
     runs-on: ubuntu-latest
     environment: dev
@@ -183,7 +183,7 @@ jobs:
           aws ecs update-service --cluster dispatchlive-dev --service dispatch --force-new-deployment
 
   deploy-prod:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && vars.ENABLE_AWS_DEPLOY == 'true'
     needs: [deploy-dev]
     runs-on: ubuntu-latest
     environment: prod

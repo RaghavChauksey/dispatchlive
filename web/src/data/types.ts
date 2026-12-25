@@ -58,6 +58,16 @@ export interface OrderRecord {
   urgency: string;
   cod_amount: number;
   cod_collected: boolean;
+  estimated_price_inr?: number | null;
+  price_breakdown?: {
+    vehicle_type: string;
+    base_fare_inr: number;
+    distance_cost_inr: number;
+    time_cost_inr: number;
+    lateness_penalty_inr: number;
+    batching_saving_inr: number;
+    total_inr: number;
+  } | null;
   notes: string | null;
   failure_reason: string | null;
   anomaly_flag: boolean;

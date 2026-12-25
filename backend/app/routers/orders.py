@@ -15,6 +15,7 @@ from app.rbac import assert_same_org, require_permission
 from app.schemas import (
     AssignOrderRequest,
     OrderCreate,
+    OrderQuoteRequest,
     OrderRatingRequest,
     OrderUpdate,
     ProofSubmitRequest,
@@ -75,6 +76,8 @@ def _serialize_order(o: Order, role: str, include_otp: str | None = None) -> dic
         "urgency": o.urgency,
         "cod_amount": o.cod_amount,
         "cod_collected": o.cod_collected,
+        "estimated_price_inr": o.estimated_price_inr,
+        "price_breakdown": o.price_breakdown,
         "notes": o.notes,
         "failure_reason": o.failure_reason,
         "anomaly_flag": o.anomaly_flag,
@@ -142,6 +145,73 @@ async def list_orders(
     return [_serialize_order(o, user.role) for o in res.scalars().all()]
 
 
+def _choose_quote_vehicle_type(weight_kg: float, temp_control: bool, is_bulky: bool, narrow_lane: bool) -> str:
+    if temp_control:
+        return "refrigerated_van"
+    if is_bulky or weight_kg > 180:
+        return "tata_ace" if weight_kg > 450 else "tempo"
+    if weight_kg > 35 and not narrow_lane:
+        return "tempo"
+    if narrow_lane or weight_kg <= 25:
+        return "ev_scooter"
+    return "motorbike"
+
+
+async def compute_order_price_quote(
+    pickup_lat: float,
+    pickup_lng: float,
+    drop_lat: float,
+    drop_lng: float,
+    weight_kg: float = 1.0,
+    temp_control: bool = False,
+    is_bulky: bool = False,
+    narrow_lane: bool = False,
+    urgency: str = "normal",
+) -> dict:
+    fastest = await compute_fastest_route(
+        pickup_lat=pickup_lat,
+        pickup_lng=pickup_lng,
+        drop_lat=drop_lat,
+        drop_lng=drop_lng,
+    )
+    vehicle_type = _choose_quote_vehicle_type(weight_kg, temp_control, is_bulky, narrow_lane)
+    breakdown = compute_trip_cost_breakdown(
+        vehicle_type=vehicle_type,
+        total_km=float(fastest["distance_km"]),
+        eta_min=float(fastest["eta_min"]),
+        urgency=urgency,
+    )
+    return {
+        "estimated_price_inr": breakdown["total_inr"],
+        "vehicle_type": vehicle_type,
+        "distance_km": fastest["distance_km"],
+        "eta_min": fastest["eta_min"],
+        "traffic_label": fastest.get("traffic_label"),
+        "source": fastest.get("source"),
+        "breakdown": breakdown,
+    }
+
+
+@router.post("/quote")
+async def quote_order_price(
+    payload: OrderQuoteRequest,
+    user: AuthUser = Depends(get_current_user),
+):
+    """Automatically calculate server-side delivery price before placing an order."""
+    require_permission(user.role, "orders:create")
+    return await compute_order_price_quote(
+        pickup_lat=payload.pickup_lat,
+        pickup_lng=payload.pickup_lng,
+        drop_lat=payload.drop_lat,
+        drop_lng=payload.drop_lng,
+        weight_kg=payload.weight_kg,
+        temp_control=payload.temp_control,
+        is_bulky=payload.is_bulky,
+        narrow_lane=payload.narrow_lane,
+        urgency=payload.urgency,
+    )
+
+
 @router.post("", status_code=201)
 async def create_order(
     payload: OrderCreate,
@@ -156,6 +226,18 @@ async def create_order(
     if not cust:
         raise HTTPException(status_code=404, detail="Customer not found")
     assert_same_org(user.role, user.org_id, cust.org_id)
+
+    quote = await compute_order_price_quote(
+        pickup_lat=payload.pickup_lat,
+        pickup_lng=payload.pickup_lng,
+        drop_lat=payload.drop_lat,
+        drop_lng=payload.drop_lng,
+        weight_kg=payload.weight_kg,
+        temp_control=payload.temp_control,
+        is_bulky=payload.is_bulky,
+        narrow_lane=payload.narrow_lane,
+        urgency=payload.urgency,
+    )
 
     otp_plain = f"{secrets.randbelow(900000) + 100000}"
     order = Order(
@@ -178,6 +260,8 @@ async def create_order(
         narrow_lane=payload.narrow_lane,
         urgency=payload.urgency,
         cod_amount=payload.cod_amount,
+        estimated_price_inr=quote["estimated_price_inr"],
+        price_breakdown=quote["breakdown"],
         otp_hash=hash_password(otp_plain),
         notes=payload.notes,
         sla_due_at=datetime.now(timezone.utc) + timedelta(minutes=payload.sla_minutes),
@@ -784,6 +868,41 @@ async def transition_status(
         {"order_id": order.id, "status": target, "rider_id": order.assigned_rider_id},
     )
     return _serialize_order(order, user.role)
+
+
+@router.post("/{order_id}/refresh-route")
+async def refresh_order_route(
+    order_id: str,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Recompute an active order's fastest route against live traffic (TomTom/OSRM)."""
+    order = await _get_authorized_order(db, order_id, user)
+    if order.status in ("DELIVERED", "FAILED", "CANCELLED"):
+        raise HTTPException(status_code=409, detail=f"Cannot refresh route for terminal status '{order.status}'")
+    rider = (
+        (await db.execute(select(Rider).where(Rider.id == order.assigned_rider_id))).scalar_one_or_none()
+        if order.assigned_rider_id
+        else None
+    )
+    fastest = await compute_fastest_route(
+        pickup_lat=order.pickup_lat,
+        pickup_lng=order.pickup_lng,
+        drop_lat=order.drop_lat,
+        drop_lng=order.drop_lng,
+        rider_lat=rider.last_lat if rider else None,
+        rider_lng=rider.last_lng if rider else None,
+    )
+    order.assigned_route = fastest
+    await db.commit()
+    await ws_hub.broadcast_order_event(
+        order.org_id,
+        order.id,
+        order.assigned_rider_id,
+        order.customer_id,
+        {"order_id": order.id, "status": order.status, "rider_id": order.assigned_rider_id, "assigned_route": fastest},
+    )
+    return {"order_id": order.id, "assigned_route": fastest}
 
 
 @router.get("/{order_id}/tracking")

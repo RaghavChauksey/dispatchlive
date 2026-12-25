@@ -226,9 +226,10 @@ async def get_traffic_hotspots(
     zones.sort(key=lambda z: (-z["traffic_ratio"], -z["sample_count"]))
     top5 = zones[:5]
 
+    tile_key = settings.tomtom_tile_api_key or settings.tomtom_api_key
     tomtom_tile = (
-        f"https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{{z}}/{{x}}/{{y}}.png?key={settings.tomtom_api_key}"
-        if settings.tomtom_api_key
+        f"https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{{z}}/{{x}}/{{y}}.png?key={tile_key}"
+        if tile_key
         else None
     )
     return {
@@ -238,3 +239,79 @@ async def get_traffic_hotspots(
         "traffic_tile_url": tomtom_tile,
         "max_traffic_ratio": top5[0]["traffic_ratio"] if top5 else 1.0,
     }
+
+
+@router.get("/incidents")
+async def get_traffic_incidents(
+    min_lat: float = Query(default=12.88, ge=-90, le=90),
+    min_lng: float = Query(default=77.49, ge=-180, le=180),
+    max_lat: float = Query(default=13.10, ge=-90, le=90),
+    max_lng: float = Query(default=77.73, ge=-180, le=180),
+    _user: AuthUser = Depends(get_current_user),
+):
+    """Fetch live TomTom Traffic Incidents v5 (road closures, jams, accidents) for bbox.
+    Returns empty list with source='unconfigured' when TOMTOM_API_KEY is unset.
+    """
+    settings = get_settings()
+    if not settings.tomtom_api_key:
+        return {"source": "unconfigured", "incidents": [], "count": 0}
+
+    key = f"inc:{min_lat:.2f},{min_lng:.2f},{max_lat:.2f},{max_lng:.2f}"
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    incidents: list[dict[str, Any]] = []
+    source = "tomtom-incidents-error"
+    bbox = f"{min_lng},{min_lat},{max_lng},{max_lat}"
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(
+                "https://api.tomtom.com/traffic/services/5/incidentDetails",
+                params={
+                    "key": settings.tomtom_api_key,
+                    "bbox": bbox,
+                    "fields": "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,events{description},from,to,delay}}}",
+                    "language": "en-GB",
+                    "timeValidityFilter": "present",
+                },
+            )
+            if resp.status_code == 200:
+                source = "tomtom-incidents-live"
+                raw = resp.json().get("incidents", [])
+                for inc in raw[:30]:
+                    geom = inc.get("geometry") or {}
+                    coords = geom.get("coordinates") or []
+                    # Point: [lng, lat]; LineString: [[lng, lat], ...]
+                    lat = lng = None
+                    if geom.get("type") == "Point" and len(coords) >= 2:
+                        lng, lat = float(coords[0]), float(coords[1])
+                    elif geom.get("type") == "LineString" and coords:
+                        mid = coords[len(coords) // 2]
+                        lng, lat = float(mid[0]), float(mid[1])
+                    if lat is None or lng is None:
+                        continue
+                    props = inc.get("properties") or {}
+                    events = props.get("events") or []
+                    desc = events[0].get("description", "Traffic incident") if events else "Traffic incident"
+                    mag = int(props.get("magnitudeOfDelay") or 0)
+                    delay_s = float(props.get("delay") or 0.0)
+                    incidents.append(
+                        {
+                            "id": str(props.get("id") or f"{lat:.4f},{lng:.4f}"),
+                            "lat": lat,
+                            "lng": lng,
+                            "description": desc,
+                            "from_road": props.get("from"),
+                            "to_road": props.get("to"),
+                            "severity": "major" if mag >= 3 else ("moderate" if mag == 2 else "minor"),
+                            "delay_min": int(round(delay_s / 60.0)),
+                            "icon_category": int(props.get("iconCategory") or 0),
+                        }
+                    )
+    except Exception:
+        incidents = []
+
+    out = {"source": source, "incidents": incidents, "count": len(incidents)}
+    _cache_set(key, out, 180.0)
+    return out

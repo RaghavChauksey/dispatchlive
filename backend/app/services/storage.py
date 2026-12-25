@@ -14,13 +14,12 @@ def generate_pod_upload_url(org_id: str, order_id: str, filename: str, content_t
     safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)[:80]
     s3_key = f"pod/{org_id}/{order_id}/{uuid.uuid4().hex}_{safe_name}"
 
-    if boto3 is not None and settings.app_env != "test" and settings.s3_endpoint_url:
+    if boto3 is not None and settings.app_env != "test":
         try:
-            client = boto3.client(
-                "s3",
-                region_name=settings.s3_region,
-                endpoint_url=settings.s3_endpoint_url,
-            )
+            client_kwargs: dict = {"region_name": settings.s3_region}
+            if settings.s3_endpoint_url:
+                client_kwargs["endpoint_url"] = settings.s3_endpoint_url
+            client = boto3.client("s3", **client_kwargs)
             url = client.generate_presigned_url(
                 ClientMethod="put_object",
                 Params={"Bucket": settings.s3_bucket, "Key": s3_key, "ContentType": content_type},

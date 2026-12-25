@@ -11,6 +11,7 @@ from app.rbac import assert_same_org, require_permission
 from app.schemas import DispatchApproveRequest, DispatchOfferRejectRequest, DispatchPauseRequest, DispatchSuggestRequest
 from app.services.audit import write_audit_log
 from app.services.auto_dispatch import (
+    compute_active_rider_loads,
     is_org_auto_paused,
     reoffer_order_now,
     run_auto_dispatch_tick,
@@ -33,13 +34,7 @@ async def _gather_problem(db: AsyncSession, org_id: str, order_ids: list[str] | 
 
     riders = list((await db.execute(select(Rider).where(Rider.org_id == org_id, Rider.on_shift == True))).scalars().all())  # noqa: E712
     cached = await location_cache.get_org_positions(org_id)
-
-    active_counts_res = await db.execute(
-        select(Order.assigned_rider_id, func.count(Order.id))
-        .where(Order.org_id == org_id, Order.status.in_(ACTIVE_TRACKING_STATUSES))
-        .group_by(Order.assigned_rider_id)
-    )
-    active_counts = {row[0]: int(row[1]) for row in active_counts_res.all() if row[0]}
+    rider_loads = await compute_active_rider_loads(db, org_id)
 
     engine_orders = [
         {
@@ -83,7 +78,10 @@ async def _gather_problem(db: AsyncSession, org_id: str, order_ids: list[str] | 
                 "cod_cap": r.cod_cap,
                 "current_cod": r.current_cod,
                 "shift_hours_limit": r.shift_hours_limit,
-                "active_orders": active_counts.get(r.id, 0),
+                "active_orders": int((rider_loads.get(r.id) or {}).get("active_orders", 0)),
+                "current_load_kg": float((rider_loads.get(r.id) or {}).get("current_load_kg", 0.0)),
+                "current_load_vol": float((rider_loads.get(r.id) or {}).get("current_load_vol", 0.0)),
+                "hours_used": float((rider_loads.get(r.id) or {}).get("hours_used", 0.0)),
                 "battery_pct": float(pos.get("battery_pct", 85.0)) if pos and pos.get("battery_pct") is not None else 85.0,
             }
         )
@@ -117,6 +115,7 @@ async def _apply_ai_assignments(
         o.assigned_rider_id = s["rider_id"]
         o.status = "ASSIGNED"
         o.assigned_route = fastest_route
+        o.dispatch_queue_state = "assigned"
         s["assigned_route"] = fastest_route
         s["route_id"] = fastest_route["route_id"]
         s["route_summary"] = {
@@ -416,6 +415,7 @@ async def approve_suggestions(
         order.assigned_rider_id = rider.id
         order.status = "ASSIGNED"
         order.assigned_route = fastest_route
+        order.dispatch_queue_state = "assigned"
         db.add(
             Assignment(
                 org_id=order.org_id,

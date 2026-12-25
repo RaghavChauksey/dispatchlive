@@ -39,7 +39,7 @@ import {
   RiderRecord,
 } from "../data/types";
 import { AvatarWithPresenceDot, KpiTile, StatusChip } from "../ui/components";
-import { getRiderColor, MapView, RouteOption, TrafficHotspot } from "../ui/MapView";
+import { getRiderColor, MapView, RouteOption, TrafficHotspot, TrafficIncident } from "../ui/MapView";
 
 interface Props {
   userName: string;
@@ -92,30 +92,53 @@ export function AdminApp({
   const [collapsed, setCollapsed] = useState(false);
   const [search, setSearch] = useState("");
   const [hotspots, setHotspots] = useState<TrafficHotspot[]>([]);
+  const [incidents, setIncidents] = useState<TrafficIncident[]>([]);
+  const [incidentsSource, setIncidentsSource] = useState<string>("unconfigured");
   const [trafficTileUrl, setTrafficTileUrl] = useState<string | null>(null);
   const [showHotspots, setShowHotspots] = useState(true);
   const [liveTrafficRatio, setLiveTrafficRatio] = useState(1.0);
   const [weather, setWeather] = useState<{ temperature_c: number | null; condition: string; weather_factor: number } | null>(null);
+  const [suggestQueue, setSuggestQueue] = useState<
+    { order_id: string; external_ref: string; urgency: string; gates: string[]; reason: string; confidence: number | null }[]
+  >([]);
+  const [autoPaused, setAutoPaused] = useState<boolean>(() => !(orgSettings?.auto_assign_enabled && orgSettings?.dispatch_mode === "ai_auto"));
+  const [overrideMode, setOverrideMode] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAutoPaused(!(orgSettings?.auto_assign_enabled && orgSettings?.dispatch_mode === "ai_auto"));
+  }, [orgSettings?.auto_assign_enabled, orgSettings?.dispatch_mode]);
 
   useEffect(() => {
     const loadEnv = async () => {
       try {
-        const [hs, wx] = await Promise.all([
+        const [hs, wx, inc] = await Promise.all([
           apiFetch<{ hotspots: TrafficHotspot[]; traffic_tile_url: string | null; max_traffic_ratio: number }>("/api/v1/routing/traffic-hotspots"),
           apiFetch<{ temperature_c: number | null; condition: string; weather_factor: number }>("/api/v1/routing/weather?lat=12.9716&lng=77.5946"),
+          apiFetch<{ source: string; incidents: TrafficIncident[] }>("/api/v1/routing/incidents"),
         ]);
         setHotspots(hs.hotspots || []);
         setTrafficTileUrl(hs.traffic_tile_url);
         setLiveTrafficRatio(hs.max_traffic_ratio || 1.0);
         setWeather(wx);
+        setIncidents(inc.incidents || []);
+        setIncidentsSource(inc.source || "unconfigured");
       } catch {
         // ignore transient routing API errors
+      }
+      try {
+        const sq = await apiFetch<
+          { order_id: string; external_ref: string; urgency: string; gates: string[]; reason: string; confidence: number | null }[]
+        >("/api/v1/dispatch/suggest-queue");
+        setSuggestQueue(sq || []);
+      } catch {
+        // ignore if auditor/forbidden
       }
     };
     loadEnv();
     const t = setInterval(loadEnv, 30000);
     return () => clearInterval(t);
-  }, []);
+  }, [orders.length]);
   const [drawerOrder, setDrawerOrder] = useState<OrderRecord | null>(null);
   const [manualReason, setManualReason] = useState("Manual allotment");
   const [notifOpen, setNotifOpen] = useState(false);
@@ -145,6 +168,42 @@ export function AdminApp({
     urgency: "normal",
     cod_amount: 0,
   });
+  const [adminQuote, setAdminQuote] = useState<{
+    estimated_price_inr: number;
+    vehicle_type: string;
+    distance_km: number;
+    eta_min: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!createOpen) return;
+    const t = setTimeout(async () => {
+      try {
+        const q = await apiFetch<{ estimated_price_inr: number; vehicle_type: string; distance_km: number; eta_min: number }>(
+          "/api/v1/orders/quote",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              pickup_lat: newOrder.pickup_lat,
+              pickup_lng: newOrder.pickup_lng,
+              drop_lat: newOrder.drop_lat,
+              drop_lng: newOrder.drop_lng,
+              weight_kg: Number(newOrder.weight_kg) || 1,
+              fragile: newOrder.fragile,
+              temp_control: newOrder.temp_control,
+              is_bulky: newOrder.is_bulky,
+              narrow_lane: newOrder.narrow_lane,
+              urgency: newOrder.urgency,
+            }),
+          }
+        );
+        setAdminQuote(q);
+      } catch {
+        setAdminQuote(null);
+      }
+    }, 300);
+    return () => clearTimeout(t);
+  }, [createOpen, newOrder.pickup_lat, newOrder.pickup_lng, newOrder.drop_lat, newOrder.drop_lng, newOrder.weight_kg, newOrder.is_bulky, newOrder.narrow_lane, newOrder.temp_control, newOrder.urgency]);
   const [codDeposits, setCodDeposits] = useState<CodDepositRecord[]>([]);
   const canAudit = ["super_admin", "admin", "auditor"].includes(userRole);
   const canDispatch = ["super_admin", "admin", "dispatcher"].includes(userRole);
@@ -182,8 +241,10 @@ export function AdminApp({
   const filteredDispatchLogs = dispatchLogs.filter((l) => logModeFilter === "all" || l.mode === logModeFilter);
 
   async function runAiAutoAssign(orderIds?: string[]) {
+    if (busyAction) return;
+    setBusyAction("auto");
     try {
-      const res = await apiFetch<{ assigned_count: number; model_version: string; solver?: string; unassigned: unknown[] }>(
+      const res = await apiFetch<{ assigned_count: number; model_version: string; solver_used?: string; solver?: string; unassigned: { explanation?: string }[] }>(
         "/api/v1/dispatch/auto-assign",
         {
           method: "POST",
@@ -195,24 +256,40 @@ export function AdminApp({
         }
       );
       onRefresh();
-      onNotify(`AI Auto-Allot assigned ${res.assigned_count} order(s) using ${res.model_version} (${res.unassigned.length} unassigned).`);
+      if (res.assigned_count > 0) {
+        onNotify(`AI Auto-Allot assigned ${res.assigned_count} order(s) via ${res.solver_used || res.solver || res.model_version} (${res.unassigned.length} unassigned).`);
+      } else if (res.unassigned.length > 0) {
+        onNotify(`No orders assigned: ${res.unassigned[0]?.explanation || "constraints blocked all riders"}`);
+      } else {
+        onNotify("No pending CREATED orders to allot.");
+      }
     } catch (e: any) {
       onNotify(e.message || "AI Auto-Allot failed");
+    } finally {
+      setBusyAction(null);
     }
   }
 
   async function runAiSuggest() {
+    if (busyAction) return;
+    setBusyAction("suggest");
     try {
-      const res = await apiFetch<DispatchSuggestResponse>("/api/v1/dispatch/suggest", {
+      const res = await apiFetch<DispatchSuggestResponse & { auto_applied?: number }>("/api/v1/dispatch/suggest", {
         method: "POST",
         body: JSON.stringify({
           traffic_factor: liveTrafficRatio,
           weather_factor: weather?.weather_factor || 1.0,
         }),
       });
+      if (res.auto_applied && res.auto_applied > 0) {
+        onRefresh();
+        onNotify(`AI auto-applied ${res.auto_applied} order(s) (org is in ai_auto mode).`);
+      }
       setSuggestModal(res);
     } catch (e: any) {
       onNotify(e.message || "AI Suggest failed");
+    } finally {
+      setBusyAction(null);
     }
   }
 
@@ -251,17 +328,65 @@ export function AdminApp({
     }
   }
 
-  async function manualAssign(orderId: string, riderId: string) {
+  async function manualAssign(orderId: string, riderId: string, forceOverride?: boolean) {
+    const useOverride = Boolean(forceOverride ?? overrideMode);
+    if (useOverride && !manualReason.trim()) {
+      onNotify("Manual override requires a non-empty reason.");
+      return;
+    }
     try {
       await apiFetch(`/api/v1/orders/${orderId}/assign`, {
         method: "POST",
-        body: JSON.stringify({ rider_id: riderId, reason: manualReason }),
+        body: JSON.stringify({
+          rider_id: riderId,
+          reason: manualReason.trim() || undefined,
+          override: useOverride,
+          override_reason: useOverride ? manualReason.trim() : undefined,
+        }),
       });
       setDrawerOrder(null);
+      setOverrideMode(false);
       onRefresh();
-      onNotify("Manual allotment saved & logged.");
+      onNotify(useOverride ? "Manual override applied, flagged & logged." : "Manual allotment saved & logged.");
     } catch (e: any) {
       onNotify(e.message || "Assignment failed");
+    }
+  }
+
+  async function togglePauseAuto(paused: boolean) {
+    try {
+      const res = await apiFetch<{ paused: boolean; dispatch_mode: DispatchMode }>("/api/v1/dispatch/pause", {
+        method: "POST",
+        body: JSON.stringify({ paused }),
+      });
+      setAutoPaused(res.paused);
+      onRefresh();
+      onNotify(res.paused ? "Auto-dispatch PAUSED immediately." : "Auto-dispatch RESUMED.");
+    } catch (e: any) {
+      onNotify(e.message || "Pause toggle failed");
+    }
+  }
+
+  async function runDispatchTick() {
+    try {
+      const res = await apiFetch<{ skipped: boolean; reason?: string; expired_count?: number; results: unknown[] }>("/api/v1/dispatch/tick", {
+        method: "POST",
+      });
+      onRefresh();
+      onNotify(res.skipped ? `Tick skipped (${res.reason})` : `Auto-dispatch tick processed ${res.results.length} item(s), expired ${res.expired_count || 0}.`);
+    } catch (e: any) {
+      onNotify(e.message || "Dispatch tick failed");
+    }
+  }
+
+  async function refreshOrderRoute(orderId: string) {
+    try {
+      const res = await apiFetch<{ order_id: string; assigned_route: RouteOption }>(`/api/v1/orders/${orderId}/refresh-route`, { method: "POST" });
+      setFocusedMapOrder((cur) => (cur && cur.id === orderId ? { ...cur, assigned_route: res.assigned_route } : cur));
+      onRefresh();
+      onNotify(`Route refreshed: ${res.assigned_route.distance_km} km • ~${res.assigned_route.eta_min} min`);
+    } catch (e: any) {
+      onNotify(e.message || "Route refresh failed");
     }
   }
 
@@ -450,6 +575,7 @@ export function AdminApp({
                   routes={focusedMapOrder?.assigned_route ? [focusedMapOrder.assigned_route as RouteOption] : []}
                   selectedRouteId={focusedMapOrder?.assigned_route?.route_id || null}
                   hotspots={hotspots}
+                  incidents={incidents}
                   showHotspots={showHotspots}
                   trafficTileUrl={trafficTileUrl}
                   riderIds={riders.map((r) => r.id)}
@@ -467,7 +593,10 @@ export function AdminApp({
                     <span className="chip" style={{ background: "var(--primary-soft)", color: "var(--primary)", fontSize: 11 }}>
                       Showing {focusedMapOrder.external_ref} fastest route • {focusedMapOrder.assigned_route.distance_km} km • ~{focusedMapOrder.assigned_route.eta_min} min • {focusedMapOrder.assigned_route.live_traffic ? "TomTom live traffic" : "OSRM free-flow"}
                     </span>
-                    <button style={{ minHeight: 30, padding: "4px 8px", fontSize: 11 }} onClick={() => setFocusedMapOrder(null)}>Clear route</button>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button style={{ minHeight: 30, padding: "4px 8px", fontSize: 11 }} onClick={() => refreshOrderRoute(focusedMapOrder.id)}>Refresh Route</button>
+                      <button style={{ minHeight: 30, padding: "4px 8px", fontSize: 11 }} onClick={() => setFocusedMapOrder(null)}>Clear route</button>
+                    </div>
                   </div>
                 )}
                 {riders.length > 0 && (
@@ -530,38 +659,92 @@ export function AdminApp({
                     ))}
                   </div>
                 )}
+                <h3 style={{ marginTop: 16, marginBottom: 8 }}>Live Incidents ({incidents.length})</h3>
+                <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6 }}>Source: {incidentsSource}</div>
+                {incidents.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--muted)" }}>No active TomTom road closures or incidents in view.</div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220, overflowY: "auto" }}>
+                    {incidents.slice(0, 8).map((inc) => (
+                      <div key={inc.id} className="card" style={{ padding: 8, borderColor: inc.severity === "major" ? "var(--st-failed)" : "var(--st-at-pickup)" }}>
+                        <div style={{ fontSize: 12, fontWeight: 700 }}>{inc.description}</div>
+                        <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                          {inc.severity.toUpperCase()}{inc.delay_min > 0 ? ` • +${inc.delay_min}m` : ""}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
 
           {section === "orders" && (
-            <div className="card">
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              {suggestQueue.length > 0 && (
+                <div className="card" style={{ borderColor: "var(--st-at-pickup)", background: "rgba(217,119,6,0.08)" }}>
+                  <h3 style={{ margin: "0 0 8px", fontSize: 14 }}>Suggest Queue — Safety Gates / Escalated ({suggestQueue.length})</h3>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {suggestQueue.map((sq) => {
+                      const ord = orders.find((x) => x.id === sq.order_id);
+                      return (
+                        <div key={sq.order_id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+                          <div>
+                            <strong>{sq.external_ref}</strong> ({sq.urgency}) — {sq.gates?.join(", ") || sq.reason}
+                          </div>
+                          {canDispatch && ord && (
+                            <button style={{ minHeight: 28, padding: "2px 8px", fontSize: 11 }} onClick={() => { setOverrideMode(false); setDrawerOrder(ord); }}>Review &amp; Allot</button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              <div className="card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
                 <h3 style={{ margin: 0 }}>Orders ({filteredOrders.length})</h3>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {canManage && (
+                    <button
+                      className={autoPaused ? "btn-teal" : "btn-danger"}
+                      onClick={() => togglePauseAuto(!autoPaused)}
+                    >
+                      {autoPaused ? "Resume Auto" : "Pause Auto"}
+                    </button>
+                  )}
                   {canDispatch && (
                     <>
+                      <button onClick={runDispatchTick} disabled={busyAction !== null}>{busyAction === "tick" ? "Running..." : "Run Tick"}</button>
                       <button className="btn-primary" onClick={() => setCreateOpen(true)}><Plus size={14} /> Create Order</button>
-                      <button onClick={runAiSuggest}><Sparkles size={14} /> AI Suggest</button>
-                      <button className="btn-teal" onClick={() => runAiAutoAssign()} disabled={pendingOrders.length === 0}><Bot size={14} /> AI Auto-Allot All</button>
+                      <button onClick={runAiSuggest} disabled={busyAction !== null || pendingOrders.length === 0} title={pendingOrders.length === 0 ? "No pending CREATED orders" : undefined}>
+                        <Sparkles size={14} /> {busyAction === "suggest" ? "Thinking..." : `AI Suggest (${pendingOrders.length})`}
+                      </button>
+                      <button className="btn-teal" onClick={() => runAiAutoAssign()} disabled={busyAction !== null || pendingOrders.length === 0} title={pendingOrders.length === 0 ? "No pending CREATED orders — create an order first" : undefined}>
+                        <Bot size={14} /> {busyAction === "auto" ? "Allotting..." : `AI Auto-Allot All (${pendingOrders.length})`}
+                      </button>
                     </>
                   )}
                 </div>
               </div>
               <div className="table-scroll">
                 <table className="table">
-                  <thead><tr><th>Ref</th><th>Route</th><th>Specs</th><th>Status</th><th>Rider</th><th>Action</th></tr></thead>
+                  <thead><tr><th>Ref</th><th>Route</th><th>Specs</th><th>Price</th><th>Status</th><th>Rider</th><th>Action</th></tr></thead>
                   <tbody>
                     {filteredOrders.map((o) => (
                       <tr key={o.id}>
                         <td className="tabular" style={{ fontWeight: 700 }}>{o.external_ref}</td>
                         <td style={{ fontSize: 12, color: "var(--muted)" }}>{o.pickup_address} → {o.drop_address}</td>
                         <td style={{ fontSize: 12 }}>{o.weight_kg}kg {o.temp_control ? "❄" : ""} {o.fragile ? "⚠" : ""} {o.is_bulky ? "📦Bulky" : ""} {o.narrow_lane ? "↔Narrow" : ""} {o.cod_amount > 0 ? `COD ₹${o.cod_amount}` : ""}</td>
+                        <td className="tabular" style={{ fontWeight: 700, fontSize: 12 }}>{o.estimated_price_inr != null ? `₹${o.estimated_price_inr.toFixed(0)}` : "—"}</td>
                         <td><StatusChip status={o.status} /></td>
                         <td>{o.assigned_rider_id ? riders.find((r) => r.id === o.assigned_rider_id)?.name || o.assigned_rider_id.slice(0, 6) : "—"}</td>
                         <td>
                           {canDispatch && o.status === "CREATED" && (
-                            <button style={{ minHeight: 32, padding: "4px 8px", fontSize: 12 }} onClick={() => setDrawerOrder(o)}>Allot</button>
+                            <button style={{ minHeight: 32, padding: "4px 8px", fontSize: 12 }} onClick={() => { setOverrideMode(false); setDrawerOrder(o); }}>Allot</button>
+                          )}
+                          {canManage && ["ASSIGNED", "ACCEPTED"].includes(o.status) && (
+                            <button className="btn-danger" style={{ minHeight: 32, padding: "4px 8px", fontSize: 12 }} onClick={() => { setOverrideMode(true); setManualReason(""); setDrawerOrder(o); }}>Override</button>
                           )}
                           {o.assigned_route && (
                             <button style={{ minHeight: 32, padding: "4px 8px", fontSize: 12 }} onClick={() => { setFocusedMapOrder(o); setSection("map"); }}>
@@ -573,6 +756,7 @@ export function AdminApp({
                     ))}
                   </tbody>
                 </table>
+              </div>
               </div>
             </div>
           )}
@@ -771,7 +955,7 @@ export function AdminApp({
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
                   <h3 style={{ margin: 0 }}>Allocation Decision Log ({filteredDispatchLogs.length})</h3>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {["all", "ai_auto", "manual", "ai_suggested_approved", "ai_unassigned"].map((m) => (
+                    {["all", "ai_auto", "manual", "manual_override", "ai_suggest_gate", "ai_suggested_approved", "ai_unassigned"].map((m) => (
                       <button key={m} className={logModeFilter === m ? "btn-primary" : undefined} style={{ minHeight: 32, padding: "4px 8px", fontSize: 11 }} onClick={() => setLogModeFilter(m)}>
                         {m}
                       </button>
@@ -828,20 +1012,39 @@ export function AdminApp({
       {drawerOrder && (
         <div className="drawer fade-slide">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-            <h3 style={{ margin: 0 }}>Allot {drawerOrder.external_ref}</h3>
-            <button className="btn-ghost" onClick={() => setDrawerOrder(null)}><X size={18} /></button>
+            <h3 style={{ margin: 0 }}>{overrideMode ? `Override ${drawerOrder.external_ref}` : `Allot ${drawerOrder.external_ref}`}</h3>
+            <button className="btn-ghost" onClick={() => { setDrawerOrder(null); setOverrideMode(false); }}><X size={18} /></button>
           </div>
-          <button className="btn-teal" style={{ width: "100%", marginBottom: 12 }} onClick={() => { runAiAutoAssign([drawerOrder.id]); setDrawerOrder(null); }}>
-            <Bot size={16} /> AI / OR-Tools Auto-Allot
-          </button>
-          <input value={manualReason} onChange={(e) => setManualReason(e.target.value)} placeholder="Manual assignment reason" style={{ marginBottom: 10 }} />
+          {!overrideMode && drawerOrder.status === "CREATED" && (
+            <button className="btn-teal" style={{ width: "100%", marginBottom: 12 }} onClick={() => { runAiAutoAssign([drawerOrder.id]); setDrawerOrder(null); }}>
+              <Bot size={16} /> AI / OR-Tools Auto-Allot
+            </button>
+          )}
+          {canManage && (
+            <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, marginBottom: 8, color: overrideMode ? "var(--st-failed)" : "var(--muted)", fontWeight: overrideMode ? 700 : 500 }}>
+              <span>Admin Override (bypasses eligibility, flagged &amp; logged)</span>
+              <input type="checkbox" checked={overrideMode} onChange={(e) => setOverrideMode(e.target.checked)} style={{ width: 16, minHeight: 16 }} />
+            </label>
+          )}
+          <input
+            value={manualReason}
+            onChange={(e) => setManualReason(e.target.value)}
+            placeholder={overrideMode ? "REQUIRED override reason..." : "Manual assignment reason"}
+            style={{ marginBottom: 10, borderColor: overrideMode && !manualReason.trim() ? "var(--st-failed)" : undefined }}
+          />
           {riders.map((r) => (
             <div key={r.id} className="card" style={{ marginBottom: 8, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <div>
                 <div style={{ fontWeight: 700, fontSize: 13 }}>{r.name}</div>
                 <div style={{ fontSize: 11, color: "var(--muted)" }}>{r.vehicle?.vehicle_type || "no vehicle"} • {r.status} • COD ₹{r.current_cod}/{r.cod_cap}</div>
               </div>
-              <button className="btn-primary" style={{ minHeight: 34, padding: "4px 10px", fontSize: 12 }} onClick={() => manualAssign(drawerOrder.id, r.id)}>Assign</button>
+              <button
+                className={overrideMode ? "btn-danger" : "btn-primary"}
+                style={{ minHeight: 34, padding: "4px 10px", fontSize: 12 }}
+                onClick={() => manualAssign(drawerOrder.id, r.id, overrideMode)}
+              >
+                {overrideMode ? "Override" : "Assign"}
+              </button>
             </div>
           ))}
         </div>
@@ -851,12 +1054,26 @@ export function AdminApp({
         <div className="modal-backdrop">
           <div className="modal">
             <h3 style={{ marginTop: 0 }}>Dispatch Suggestions ({suggestModal.solver})</h3>
+            {suggestModal.suggestions.length === 0 && (suggestModal.unassigned?.length || 0) === 0 && (
+              <div style={{ fontSize: 13, color: "var(--muted)", marginBottom: 10 }}>No pending CREATED orders available to dispatch.</div>
+            )}
             {suggestModal.suggestions.map((s) => (
               <div key={s.order_id} className="card" style={{ marginBottom: 8 }}>
                 <div><strong>{s.order_id.slice(0, 8)}</strong> → <strong>{s.rider_name}</strong> ({s.vehicle_type}) • Score {s.predicted_score}/100 • ETA {s.eta_minutes}m • ₹{s.estimated_cost_inr}</div>
                 <div style={{ fontSize: 12, color: "var(--muted)" }}>{s.reason}</div>
               </div>
             ))}
+            {suggestModal.unassigned && suggestModal.unassigned.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--st-failed)", marginBottom: 6 }}>Unassigned ({suggestModal.unassigned.length})</div>
+                {suggestModal.unassigned.map((u) => (
+                  <div key={u.order_id} className="card" style={{ marginBottom: 6, borderColor: "var(--st-failed)" }}>
+                    <strong>{u.order_id.slice(0, 8)}</strong>
+                    <div style={{ fontSize: 12, color: "var(--muted)" }}>{u.explanation}</div>
+                  </div>
+                ))}
+              </div>
+            )}
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
               <button onClick={() => setSuggestModal(null)}>Close</button>
               <button className="btn-teal" onClick={approveSuggestions} disabled={suggestModal.suggestions.length === 0}>Approve All</button>
@@ -869,12 +1086,27 @@ export function AdminApp({
         <div className="modal-backdrop">
           <div className="modal" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <h3 style={{ margin: 0 }}>Create Order</h3>
-            <input value={newOrder.pickup_address} onChange={(e) => setNewOrder({ ...newOrder, pickup_address: e.target.value })} placeholder="Pickup address" />
-            <input value={newOrder.drop_address} onChange={(e) => setNewOrder({ ...newOrder, drop_address: e.target.value })} placeholder="Drop address" />
-            <input value={newOrder.customer_contact} onChange={(e) => setNewOrder({ ...newOrder, customer_contact: e.target.value })} placeholder="Customer phone" />
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Pickup address
+              <input value={newOrder.pickup_address} onChange={(e) => setNewOrder({ ...newOrder, pickup_address: e.target.value })} placeholder="Pickup address" />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Drop address
+              <input value={newOrder.drop_address} onChange={(e) => setNewOrder({ ...newOrder, drop_address: e.target.value })} placeholder="Drop address" />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600 }}>
+              Customer phone
+              <input value={newOrder.customer_contact} onChange={(e) => setNewOrder({ ...newOrder, customer_contact: e.target.value })} placeholder="Customer phone" />
+            </label>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              <input type="number" value={newOrder.weight_kg} onChange={(e) => setNewOrder({ ...newOrder, weight_kg: Number(e.target.value) })} placeholder="Weight kg" />
-              <input type="number" value={newOrder.cod_amount} onChange={(e) => setNewOrder({ ...newOrder, cod_amount: Number(e.target.value) })} placeholder="COD ₹" />
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                Weight (kg)
+                <input type="number" value={newOrder.weight_kg} onChange={(e) => setNewOrder({ ...newOrder, weight_kg: Number(e.target.value) })} placeholder="Weight kg" />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                COD amount (₹)
+                <input type="number" value={newOrder.cod_amount} onChange={(e) => setNewOrder({ ...newOrder, cod_amount: Number(e.target.value) })} placeholder="COD ₹" />
+              </label>
             </div>
             <label style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
               <span>Bulky item (tempo/truck required)</span>
@@ -884,9 +1116,17 @@ export function AdminApp({
               <span>Narrow lane (2-wheeler only)</span>
               <input type="checkbox" checked={newOrder.narrow_lane} onChange={(e) => setNewOrder({ ...newOrder, narrow_lane: e.target.checked, is_bulky: e.target.checked ? false : newOrder.is_bulky })} style={{ width: 18, minHeight: 18 }} />
             </label>
+            {adminQuote && (
+              <div className="card" style={{ background: "var(--primary-soft)", borderColor: "var(--primary)", padding: "8px 10px", display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
+                <span>Auto Price ({adminQuote.vehicle_type} • {adminQuote.distance_km} km • ~{adminQuote.eta_min}m)</span>
+                <strong className="tabular" style={{ fontSize: 15, color: "var(--primary)" }}>₹{adminQuote.estimated_price_inr.toFixed(0)}</strong>
+              </div>
+            )}
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <button onClick={() => setCreateOpen(false)}>Cancel</button>
-              <button className="btn-primary" onClick={createOrderAdmin}>Create</button>
+              <button className="btn-primary" onClick={createOrderAdmin}>
+                {adminQuote ? `Create • ₹${adminQuote.estimated_price_inr.toFixed(0)}` : "Create"}
+              </button>
             </div>
           </div>
         </div>

@@ -50,6 +50,81 @@ export function RiderApp({
   const [depositOpen, setDepositOpen] = useState(false);
   const [depositAmt, setDepositAmt] = useState("");
   const [depositNote, setDepositNote] = useState("Cash handed over at hub");
+  const onShift = Boolean(riderProfile?.on_shift);
+  const [incomingOffer, setIncomingOffer] = useState<{
+    id: string;
+    order_id: string;
+    attempt_number: number;
+    eta_minutes: number | null;
+    expires_at: string;
+  } | null>(null);
+  const [offerSecsLeft, setOfferSecsLeft] = useState(0);
+  const [rejectReason, setRejectReason] = useState("Busy / too far");
+
+  useEffect(() => {
+    if (!onShift) {
+      setIncomingOffer(null);
+      return;
+    }
+    const pollOffers = async () => {
+      try {
+        const list = await apiFetch<
+          { id: string; order_id: string; attempt_number: number; eta_minutes: number | null; expires_at: string }[]
+        >("/api/v1/dispatch/offers?status=pending");
+        setIncomingOffer(list.length > 0 ? list[0] : null);
+      } catch {
+        // ignore transient errors
+      }
+    };
+    pollOffers();
+    const t = setInterval(pollOffers, 5000);
+    return () => clearInterval(t);
+  }, [onShift]);
+
+  useEffect(() => {
+    if (!incomingOffer) {
+      setOfferSecsLeft(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((new Date(incomingOffer.expires_at).getTime() - Date.now()) / 1000));
+      setOfferSecsLeft(rem);
+      if (rem === 0) setIncomingOffer(null);
+    };
+    tick();
+    const t = setInterval(tick, 1000);
+    return () => clearInterval(t);
+  }, [incomingOffer]);
+
+  async function acceptIncomingOffer() {
+    if (!incomingOffer) return;
+    try {
+      await apiFetch(`/api/v1/dispatch/offers/${incomingOffer.id}/accept`, { method: "POST" });
+      setIncomingOffer(null);
+      onRefresh();
+      setTab("active");
+      onNotify("Offer accepted! Fastest route plotted.");
+    } catch (e: any) {
+      onNotify(e.message || "Could not accept offer");
+      setIncomingOffer(null);
+    }
+  }
+
+  async function rejectIncomingOffer() {
+    if (!incomingOffer) return;
+    try {
+      await apiFetch(`/api/v1/dispatch/offers/${incomingOffer.id}/reject`, {
+        method: "POST",
+        body: JSON.stringify({ reason: rejectReason }),
+      });
+      setIncomingOffer(null);
+      onRefresh();
+      onNotify("Offer declined — re-assigning to another rider.");
+    } catch (e: any) {
+      onNotify(e.message || "Could not decline offer");
+      setIncomingOffer(null);
+    }
+  }
 
   async function submitCodDeposit() {
     if (!riderProfile) return;
@@ -74,7 +149,6 @@ export function RiderApp({
 
   const activeOrder = orders.find((o) => !["DELIVERED", "FAILED", "CANCELLED"].includes(o.status));
   const unreadCount = notifications.filter((n) => n.status !== "read").length;
-  const onShift = Boolean(riderProfile?.on_shift);
   const codRatio = Math.min(1, (riderProfile?.current_cod || 0) / Math.max(1, riderProfile?.cod_cap || 1));
   const codColor = codRatio >= 0.85 ? "var(--st-failed)" : codRatio >= 0.6 ? "var(--st-at-pickup)" : "var(--secondary)";
 
@@ -423,6 +497,28 @@ export function RiderApp({
           </div>
         )}
       </div>
+
+      {incomingOffer && (
+        <div className="modal-backdrop">
+          <div className="card" style={{ width: "min(360px, 94vw)", borderColor: "var(--primary)", display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3 style={{ margin: 0 }}>New Delivery Offer</h3>
+              <span className="chip" style={{ background: offerSecsLeft <= 10 ? "rgba(220,38,38,0.15)" : "var(--primary-soft)", color: offerSecsLeft <= 10 ? "var(--st-failed)" : "var(--primary)", fontWeight: 800 }}>
+                {offerSecsLeft}s
+              </span>
+            </div>
+            <div style={{ fontSize: 13 }}>
+              Order <strong>{incomingOffer.order_id.slice(0, 8)}</strong> • Attempt #{incomingOffer.attempt_number}
+              {incomingOffer.eta_minutes ? ` • Est. ${incomingOffer.eta_minutes} min` : ""}
+            </div>
+            <input value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="Decline reason (optional)" />
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn-danger" style={{ flex: 1 }} onClick={rejectIncomingOffer}>Decline</button>
+              <button className="btn-teal" style={{ flex: 1 }} onClick={acceptIncomingOffer}>Accept</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {depositOpen && (
         <div className="modal-backdrop">

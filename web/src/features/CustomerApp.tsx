@@ -63,6 +63,47 @@ export function CustomerApp({
   const [isBulky, setIsBulky] = useState(false);
   const [narrowLane, setNarrowLane] = useState(false);
   const [urgency, setUrgency] = useState("normal");
+  const [priceQuote, setPriceQuote] = useState<{
+    estimated_price_inr: number;
+    vehicle_type: string;
+    distance_km: number;
+    eta_min: number;
+    traffic_label?: string;
+    breakdown: { base_fare_inr: number; distance_cost_inr: number; time_cost_inr: number; lateness_penalty_inr: number; total_inr: number };
+  } | null>(null);
+  const [quoting, setQuoting] = useState(false);
+
+  useEffect(() => {
+    if (tab !== "create") return;
+    const pLat = Number(pickupLat), pLng = Number(pickupLng), dLat = Number(dropLat), dLng = Number(dropLng);
+    if (![pLat, pLng, dLat, dLng].every((v) => Number.isFinite(v))) return;
+    const timer = setTimeout(async () => {
+      setQuoting(true);
+      try {
+        const q = await apiFetch<typeof priceQuote>("/api/v1/orders/quote", {
+          method: "POST",
+          body: JSON.stringify({
+            pickup_lat: pLat,
+            pickup_lng: pLng,
+            drop_lat: dLat,
+            drop_lng: dLng,
+            weight_kg: Number(weight),
+            fragile,
+            temp_control: tempControl,
+            is_bulky: isBulky,
+            narrow_lane: narrowLane,
+            urgency,
+          }),
+        });
+        setPriceQuote(q);
+      } catch {
+        setPriceQuote(null);
+      } finally {
+        setQuoting(false);
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [tab, pickupLat, pickupLng, dropLat, dropLng, weight, fragile, tempControl, isBulky, narrowLane, urgency]);
   const [codAmount, setCodAmount] = useState(0);
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -422,10 +463,29 @@ export function CustomerApp({
                   <option value="urgent">Urgent</option>
                   <option value="critical">Critical</option>
                 </select>
-                <input type="number" min={0} value={codAmount} onChange={(e) => setCodAmount(Number(e.target.value))} placeholder="COD amount (₹)" />
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600 }}>
+                  Optional COD amount to collect on delivery (₹, 0 = prepaid)
+                  <input type="number" min={0} value={codAmount} onChange={(e) => setCodAmount(Number(e.target.value))} placeholder="COD amount (₹)" />
+                </label>
                 <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional delivery notes" />
+                <div className="card" style={{ background: "var(--primary-soft)", borderColor: "var(--primary)", padding: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ fontSize: 12, fontWeight: 700, color: "var(--primary)" }}>Auto-Calculated Delivery Price</span>
+                    <strong className="tabular" style={{ fontSize: 20, color: "var(--primary)" }}>
+                      {quoting ? "..." : priceQuote ? `₹${priceQuote.estimated_price_inr.toFixed(0)}` : "—"}
+                    </strong>
+                  </div>
+                  {priceQuote && (
+                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
+                      {priceQuote.vehicle_type} • {priceQuote.distance_km} km • ~{priceQuote.eta_min} min
+                      <br />
+                      Base ₹{priceQuote.breakdown.base_fare_inr} + Dist ₹{priceQuote.breakdown.distance_cost_inr.toFixed(0)} + Time ₹{priceQuote.breakdown.time_cost_inr.toFixed(0)}
+                      {priceQuote.breakdown.lateness_penalty_inr > 0 ? ` + Express ₹${priceQuote.breakdown.lateness_penalty_inr.toFixed(0)}` : ""}
+                    </div>
+                  )}
+                </div>
                 <button className="btn-teal" disabled={submitting} onClick={submitOrder}>
-                  {submitting ? "Placing Order..." : "Confirm & Place Order"}
+                  {submitting ? "Placing Order..." : priceQuote ? `Confirm & Place Order • ₹${priceQuote.estimated_price_inr.toFixed(0)}` : "Confirm & Place Order"}
                 </button>
               </>
             )}

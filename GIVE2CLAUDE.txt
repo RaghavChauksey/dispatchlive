@@ -1,253 +1,206 @@
-DispatchLive — Full Project Handoff & Audit Report (GIVE2CLAUDE)
-================================================================
-Generated: 2026-12-22
-Root Directory: E:\delivery
+================================================================================
+DISPATCHLIVE — COMPLETE BRIEFING FOR CLAUDE (GIVE2CLAUDE)
+Updated: 2026-12-24
+Repository: https://github.com/RaghavChauksey/dispatchlive (branch: main)
+Last Pushed Commit: 4775ea3 (+ uncommitted local changes listed below)
+================================================================================
 
-================================================================
-0. PROJECT GOAL & TARGET REQUIREMENT (CRITICAL FOR REVIEW)
-================================================================
-- Project: DispatchLive — a multi-tenant, multi-role live delivery dispatch platform (Customer, Delivery Boy/Rider, Admin/Dispatcher, Super Admin, Auditor).
-- Root directory: E:\delivery
-- Target deployment goal: Even though this is a project/demo, EVERYTHING needs to be uploaded to the cloud (AWS) and work like a real-life (IRL) live route-selector & dispatch platform (real database, real auth, real-time multi-device GPS & route selection, live road traffic congestion hotspots, real road polylines/ETAs, real manual + AI/ML auto-allotment with logs, real mobile phone usability, real SOS/notifications).
-- Known local environment: Windows 10/11, Python 3.14.7, Node.js v26.15.1 / npm 11.21.3 installed at C:\Program Files\nodejs (not on default shell PATH in older terminals). Docker CLI, Terraform CLI, and k6 are NOT installed on this machine.
+NO SECRETS INCLUDED. Gitignored local files: backend/.env, DEMO_CREDENTIALS.txt,
+backend/dispatchlive.db, .venv312/, node_modules/, dist/, .coverage.
 
-================================================================
-1. EXACT FILE INVENTORY (Excluding node_modules, __pycache__, .pytest_cache, dist)
-================================================================
-Root:
-- .env.example
-- .gitignore
-- .github/workflows/ci-cd.yml
-- docker-compose.yml
-- docker-compose.single-ec2.yml
-- README.md
-- NEED2DO.txt
-- GIVE2CLAUDE.txt (this file)
+--------------------------------------------------------------------------------
+1. WHAT THIS PROJECT IS
+--------------------------------------------------------------------------------
+Multi-tenant, multi-role live delivery dispatch platform (Customer, Delivery
+Rider, Admin, Dispatcher, Super Admin, Auditor) using:
+- Backend: FastAPI + SQLAlchemy 2 (async) + Alembic 0001-0008 + WebSocket
+- Dispatch/ML Engine: Python 3.12 + Google OR-Tools 9.15.6755 (PRIMARY solver)
+  + scikit-learn 1.10.0 HistGradientBoostingRegressor (1M synthetic baseline)
+- Frontend: React 18 + TypeScript + Vite 8.4.5 + Leaflet + Recharts 3
+- Infra configs: docker-compose.yml, docker-compose.single-ec2.yml, Caddyfile,
+  GitHub Actions CI/CD, Terraform skeletons (not yet applied to AWS)
 
-Backend (backend/):
-- Dockerfile, requirements.txt, alembic.ini, alembic/env.py
-- alembic/versions/0001_initial_schema.py
-- alembic/versions/0002_dispatch_ai_logs.py
-- dispatchlive.db (seeded local SQLite database)
-- app/__init__.py, main.py, config.py, db.py, models.py, schemas.py, auth.py, rbac.py, state_machine.py, security.py, geo.py, ws.py
-- app/services/__init__.py, redis_store.py, storage.py, notifications.py, audit.py, dispatch_client.py
-- app/routers/__init__.py, auth.py, orgs.py, orders.py, locations.py, dispatch.py, audit.py, reports.py, privacy.py, notifications.py
-- scripts/__init__.py, seed.py, gps_simulator.py
-- tests/conftest.py, test_audit_immutability.py, test_auth_register.py, test_dispatch_integration.py, test_location_tracking.py, test_notifications_sos.py, test_orders_state_machine.py, test_permissions.py, test_reports_privacy.py, test_security_idor.py
+Live local dev servers (running right now to avoid unrelated port-8000 forward):
+- Backend:  http://127.0.0.1:8010 (AUTO_DISPATCH_ENABLED=true)
+- Web UI:   http://localhost:5174 (proxies /api and /ws -> 127.0.0.1:8010)
+- Phone LAN: http://192.168.1.11:5174 (requires Wi-Fi profile Private + port 5174
+  firewall rule; phone GPS requires HTTPS in Step 4)
 
-AI/ML Dispatch Engine (dispatch/):
-- Dockerfile, requirements.txt, train_model.py, engine.py, server.py
-- model/rider_ranker.joblib (621.9 KB)
-- model/model_meta.json
+--------------------------------------------------------------------------------
+2. EVERYTHING COMPLETED & VERIFIED
+--------------------------------------------------------------------------------
+[DONE & PUSHED — 4775ea3]
+- Security & Auth:
+  * Public POST /api/v1/auth/register ALWAYS ignores client role -> customer.
+  * Staff onboarding via SHA-256 hashed single-use StaffInvite tokens.
+  * Rider onboarding via RiderApplication + admin approval.
+  * SECRET_KEY production startup guard (refuses default or < 32 chars in prod).
+  * Deny-by-default RBAC matrix (6 roles, 24 perms) + org isolation + IDOR checks.
+  * Immutable append-only audit_logs & assignment_outcomes (DB triggers + 405).
+  * Demo credentials removed from AuthPage UI (stored in gitignored DEMO_CREDENTIALS.txt).
+- Step 0 (CI & Python 3.12):
+  * Local .venv312 (Python 3.12.10, ortools 9.15.6755).
+  * Fixed OR-Tools 9.15 Swig TypeError (VehicleVar.SetValues(eligible + [-1])).
+  * Fixed SQLAlchemy 2.1 postgres driver (postgresql:// -> postgresql+psycopg2:// in env.py).
+  * Fixed alembic.ini missing qualname + missing greenlet in requirements.txt.
+  * GitHub Actions run 51321132235: ALL 4 test/build jobs PASSED
+    (backend-sqlite-test, solver-ortools-test, postgres-rls-test 0001-0007, web-build-and-audit).
+- Step 1 (OR-Tools primary decision-maker):
+  * engine.py: OR-Tools (ortools-pdptw-cost-v2) is authoritative; dropped orders
+    stay unassigned (NO silent greedy override). Greedy only runs as labelled
+    fallback `greedy-fallback-<model_version>` with `fallback_reason`.
+  * Hardened solver dimensions: Weight, Volume, COD (paise), per-vehicle Time/
+    shift-hours (AddDimensionWithVehicleTransits + CumulVar(End).SetMax), soft
+    urgency SLAs, stop-by-stop eligibility.py verification.
+  *dispatch/tests/test_ortools_solver.py (7/7 passed, 34.34s):
+    - 3 nearby orders batched on 1 rider
+    - 6-order mix: OR-Tools ₹214.75/100% vs Greedy ₹310.61/100% (30.9% cheaper)
+    - 2-order tight SLA: OR-Tools ₹50.90/100% vs Greedy ₹88.74/50% (42.6% cheaper, +50pp on-time)
+    - Bulky, narrow-lane, single & cumulative COD cap enforced inside OR-Tools
+    - 2,000-scenario property test (1,000 OR-Tools + 1,000 greedy): 0 violations
+- Step 2 (Real road-time matrix + vehicle scaling + cache):
+  * routing_service.compute_road_matrix(): TomTom Matrix v2 (live traffic,
+    departAt="now") -> OSRM Table API -> Haversine fallback.
+  * Cached in memory by coordinates rounded to 3 decimals (~110m grid, 600s TTL).
+  * VEHICLE_TIME_SCALING in dispatch/eligibility.py: bikes lose far less in
+    traffic (0.20-0.50) than cars (1.00) & vans/trucks (1.15-1.30); enclosed
+    vehicles lose less in rain (0.35-0.50) than open 2-wheelers (0.75-0.85).
+    No double-counting when matrix includes live traffic.
+- Step 3 Backend (Auto-dispatch loop, 0007_auto_dispatch_offers.py):
+  * 25s batch loop (gated by AUTO_DISPATCH_ENABLED) + immediate `instant` trigger.
+  * Single-leader lock (Redis SET NX PX 25000, asyncio.Lock fallback).
+  * Rider offer flow (dispatch_offers table, 30s accept window, reject/timeout
+    re-runs solver excluding declined riders up to 3 attempts -> dispatcher alert).
+  * Pause Auto switch (/dispatch/pause): instant in-memory abort flag + DB flag.
+  * Safety gates -> suggest_queue (model_unavailable, solver_fallback_used,
+    low_confidence < 0.55, low_deadline_margin < 5m).
+  * Admin/super_admin-only manual override with required reason, anomaly_flag=True,
+    manual_override=True, DispatchDecisionLog + AuditLog.
+- Live Map & TomTom:
+  * Per-rider 12-color markers + matching polylines + white casing + clickable
+    legend + auto fitBounds.
+  * Verified live TomTom Routing (`tomtom-live`), Matrix v2 (`tomtom-matrix-live`
+    after departAt="now" fix), and Traffic Flow Tiles (HTTP 200).
+  * Open-Meteo live weather & OSM base tiles working.
 
-Frontend UI (web/):
-- Dockerfile, package.json, package-lock.json, tsconfig.json, vite.config.ts, index.html, public/manifest.json
-- src/main.tsx, src/index.css, src/App.tsx
-- src/data/types.ts, src/data/mockData.ts
-- src/ui/components.tsx, src/ui/MapView.tsx
-- src/features/AuthPage.tsx, CustomerApp.tsx, RiderApp.tsx, AdminApp.tsx
+[DONE LOCALLY — UNCOMMITTED — VERIFIED]
+- Step 3 UI controls:
+  * AdminApp: Pause Auto / Resume Auto toggle, Run Tick button, Suggest Queue
+    panel, Admin Override mode with required reason, Override button on
+    ASSIGNED/ACCEPTED orders, manual_override/ai_suggest_gate log filter pills,
+    pending count & disabled tooltips on AI Suggest/Auto-Allot buttons,
+    busyAction loading states ("Thinking..."/"Allotting..."), unassigned orders
+    shown inside Dispatch Suggestions modal, labeled Create Order modal fields.
+  * RiderApp: polls pending offers every 5s while online; Incoming Delivery
+    Offer modal with live countdown timer, Accept, and Decline with reason.
+- CI fix (ci-cd.yml):
+  * aquasecurity/trivy-action@0.28.0 -> v0.36.0.
+  * deploy-dev / deploy-prod gated on vars.ENABLE_AWS_DEPLOY == 'true'.
+- Separate browser tile key:
+  * Added TOMTOM_TILE_API_KEY in config.py/.env.example/routing.py so browser
+    tiles don't expose server Routing/Matrix key (falls back to TOMTOM_API_KEY).
+- Real AWS S3 presigning fix (storage.py):
+  * Removed `and settings.s3_endpoint_url` gate so boto3 presigns real AWS S3
+    when S3_ENDPOINT_URL is empty. Verified with unit test.
+- Real ongoing rider load & shift hours (auto_dispatch.py + dispatch.py):
+  * Shared compute_active_rider_loads(db, org_id) sums active_orders,
+    current_load_kg, current_load_vol, and hours_used across ACTIVE_TRACKING_STATUSES
+    + "ASSIGNED" (caught and fixed missing "ASSIGNED" in test!).
+- TomTom Traffic Incidents & Route Refresh:
+  * GET /api/v1/routing/incidents (TomTom v5 incidentDetails, cached 180s).
+  * POST /api/v1/orders/{order_id}/refresh-route.
+  * Incident markers + Live Incidents sidebar + Refresh Route button in MapView/AdminApp.
+- Retrained & pinned scikit-learn==1.10.0:
+  * Retrained 1M-row model (631.0 KB, 31.8s, score MAE 1.75/R2 0.9878,
+    ETA MAE 2.72m/R2 0.9917 — SYNTHETIC ONLY). Zero InconsistentVersionWarnings!
+- Dispatch lag & stale state fixes:
+  * dispatch_client.py 30s circuit breaker (0.35s connect timeout): /model-info
+    latency dropped from 2,610 ms -> 8 ms!
+  * dispatch.py sets dispatch_queue_state="assigned" on assign/approve.
+  * engine.py returns solver_used="no-pending-orders" when orders list is empty.
+- Server-side Automatic Delivery Pricing (0008_order_estimated_price.py):
+  * POST /api/v1/orders/quote (customer/staff) + automatic pricing on every
+    POST /api/v1/orders using live fastest route + cheapest eligible vehicle class
+    + compute_trip_cost_breakdown().
+  * Live price preview cards in CustomerApp & AdminApp Create Order forms +
+    Price column in Orders table. (Local DB synced & 33 orders backfilled.)
+  * Verified live via proxy: 2kg parcel = ₹72.50 (ev_scooter, 7.5km, ~25m),
+    300kg bulky = ₹215.00 (tempo, 7.5km, ~25m), both tomtom-live.
+- vite.config.ts: reads VITE_API_TARGET and VITE_PORT for side-by-side dev ports.
 
-Infra / Load Test / Docs:
-- infra/terraform/variables.tf, envs/dev/main.tf, envs/prod/main.tf
-- infra/terraform/modules/{vpc,database,cache,auth,storage,compute,edge,observability}/main.tf
-- loadtest/k6_location_pings.js
-- docs/{AIML_DISPATCH,ARCHITECTURE,COST,ERD,PERMISSIONS,RUNBOOK,SECURITY}.md
+Test summary:
+- dispatch/tests/test_ortools_solver.py: 7/7 passed (34.34s, 0 sklearn warnings)
+- backend/tests/test_quick_cleanup.py: 2/2 passed (3.47s)
+- backend/tests/test_auto_dispatch_loop.py, test_dispatch_integration.py, test_routing.py: 7/7 passed
+- web/ npm run build: 0 errors (1.35s, dist/assets/index-Cxppr-R-.js ~805 kB)
+- alembic upgrade head --sql (PG 0001-0008): clean through COMMIT;
 
-(Note: Earlier React Native rider-app/ and first React web/ prototypes were deleted when user briefly requested Flutter, then rebuilt in React web/ when user switched back to React. No Flutter files exist.)
+--------------------------------------------------------------------------------
+3. CONSTRAINTS & MODEL SCOPE (EXACT)
+--------------------------------------------------------------------------------
+Kept: on_shift, cold_chain, fragile (trust >= 0.75), bulky_vehicle_class
+  ({tempo, tata_ace, mini_truck, van, refrigerated_van}), narrow_lane_access
+  ({bicycle, ev_scooter, cargo_bike, bike, motorbike}), weight_capacity,
+  volume_capacity, COD cap (+ deposit reset workflow), shift_hours_limit,
+  cost minimization.
+Dropped by design: package dimensions, closed box, insulated-vs-active-reefer,
+  battery/fuel %, separate rating/completion/cancellation columns, high-value/priority gating.
 
-================================================================
-2. BACKEND DETAILS (backend/) — WHAT IS ACTUALLY IMPLEMENTED
-================================================================
-Stack & Configuration (app/config.py, app/db.py, app/main.py):
-- FastAPI async API with SQLAlchemy 2 (create_async_engine), Pydantic v2 (pydantic-settings), Uvicorn.
-- Dual-DB support: PostgreSQL (asyncpg / psycopg2-binary) in Docker/AWS, SQLite (aiosqlite) locally.
-- Middleware: X-Request-ID, structured JSON request logs, security headers (X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Strict-Transport-Security), in-memory rate limiter (InMemoryRateLimiter — NOT Redis-backed yet), CORS allowlist + dev regex allowing http://(localhost|127.0.0.1|192.168.x.x|10.x.x.x)(:port).
-- Health endpoints: GET /healthz, GET /readyz (DB SELECT 1 + Redis/memory ping + WS count).
-- WebSocket hub: WS /ws/live?token=<access_token> (app/ws.py) with per-role/org/ownership filtering and customer tracking cutoff when orders reach terminal status. In-memory client list only (_clients); Redis pub/sub listener loop to fan out across multiple ECS containers is NOT implemented yet (redis_store.py publishes to Redis channel, nothing subscribes!).
+--------------------------------------------------------------------------------
+4. REMAINING TO-DO (WHAT'S LEFT)
+--------------------------------------------------------------------------------
+Immediate:
+1. Commit & push the uncommitted local cleanup + auto-pricing + 0008 migration,
+   and confirm GitHub Actions turns ALL GREEN (incl. container-scan with trivy v0.36.0
+   and postgres-rls-test with 0001-0008).
+2. Old chat-shared TomTom key revoked (done). Still to do in TomTom Developer
+   Portal: IP-restrict server TOMTOM_API_KEY and create a separate
+   domain-restricted TOMTOM_TILE_API_KEY in backend/.env.
+3. Redact/lower httpx INFO logging so `?key=...` never appears in server logs.
+4. Mobile LAN access (local dev): switch Wi-Fi R001 Public->Private + allow TCP 5174.
 
-Database Schema (app/models.py, Alembic 0001_initial_schema.py & 0002_dispatch_ai_logs.py):
-18 tables:
-1. organisations (includes auto_assign_enabled, dispatch_mode [manual|ai_suggest|ai_auto], location_retention_days)
-2. users (email unique, phone_enc, password_hash, is_active, mfa_enabled, token_version, deleted_at)
-3. roles (unique org_id, name)
-4. user_roles (unique user_id, role_id)
-5. vehicles (plate_number, vehicle_type, capacity_kg, capacity_vol, cold_chain)
-6. riders (user_id, vehicle_id, on_shift, status, trust_score, cod_cap, current_cod, shift_hours_limit, active_device_id, last_lat, last_lng, last_ping_at)
-7. devices (user_id, device_uid, platform, push_token, is_active, last_seen_at)
-8. orders (external_ref, customer_id, assigned_rider_id, status, encrypted pickup/drop address & contact, lat/lng, weight, volume, fragile, temp_control, urgency, cod_amount, cod_collected, otp_hash, failure_reason, anomaly_flag, sla_due_at)
-9. order_items
-10. assignments
-11. status_events (from_status, to_status, actor_id, device_id, lat, lng, reason)
-12. location_pings (unique rider_id+seq, index rider_id+recorded_at; Postgres migration adds PostGIS geometry(Point,4326) generated column + GIST index + daily range partitioning + default partition)
-13. proofs_of_delivery (proof_type otp/photo/signature, s3_key, signature_data, otp_verified, cod_confirmed, lat, lng, far_from_drop_anomaly)
-14. cod_ledger (entry_type collected/settled)
-15. notifications (channel fcm/sms/email/sos, event_type, destination_masked, payload JSON, status)
-16. audit_logs (append-only: Postgres BEFORE UPDATE OR DELETE trigger + REVOKE UPDATE,DELETE,TRUNCATE; SQLite BEFORE UPDATE/DELETE RAISE(ABORT))
-17. dispatch_decision_logs (order_id, rider_id, mode [manual|ai_auto|ai_suggested_approved|ai_unassigned], model_version, predicted_score, predicted_eta_min, reason, feature_snapshot JSON, rejected_riders JSON, decided_by)
-18. api_keys (table exists, no router/auth middleware consumes it yet)
+Step 4 — Deploy (live HTTPS):
+- Deploy docker-compose.single-ec2.yml + Caddy HTTPS on 1 small server (EC2/Lightsail).
+- Strong prod SECRET_KEY, remove seeded accounts, open only ports 80/443,
+  billing alarm, nightly pg_dump to S3.
+- Test on 2-3 real phones (HTTPS is required for real mobile GPS).
+- Wire actual browser PUT fetch(upload_url, {method:"PUT", body:file}) in RiderApp
+  when real S3/LocalStack is configured (currently gets key without uploading bytes).
+- Add Privacy Policy page & explicit rider GPS consent screen.
 
-RLS: Postgres migrations enable + force Row-Level Security on all 17 tenant tables using current_setting('app.current_org_id', true) and app.bypass_rls. app/auth.py sets these per request via apply_rls_context. NOT yet tested on a live PostgreSQL instance (only SQLite tested locally).
+Step 5 — Re-scope ML to feed the solver:
+- Feed ETA model predictions into OR-Tools arc costs; drop synthetic "suitability"
+  as a decision input.
+- Add acceptance-probability model once real offer accept/reject rows exist.
+- Add shadow mode + model_versions table with promote/rollback.
+- Label current model `baseline-synthetic` everywhere.
 
-Auth, RBAC & Security (app/auth.py, app/rbac.py, app/security.py, app/routers/auth.py):
-- Passwords: bcrypt hashing/verification.
-- PII: Fernet encryption derived from SECRET_KEY (or PII_ENCRYPTION_KEY) for phone & pickup/drop addresses; masking helpers for phone/email.
-- JWT: Local HS256 issuer with Cognito-style claims (sub, org_id, cognito:groups, token_use, tv token version for revocation, device_id). Real AWS Cognito JWKS RS256 verification is NOT implemented yet (cognito_enabled config flag exists, decode_token only uses settings.secret_key!).
-- Single-device binding: Riders logging in from a new device_uid deactivate old devices and supersede old tokens.
-- Registration & login behavior:
-  - POST /api/v1/auth/register: saves new user to DB, creates default org (metro-express) if DB is empty, hashes password, assigns role (customer, rider, admin, dispatcher), auto-creates Rider + Vehicle if role == "rider", writes audit_logs (auth.register), returns JWT tokens. Duplicate email -> 409 Conflict. Security note: allow_admin_self_register defaults to True in dev; enforced blocked in prod.
-  - POST /api/v1/auth/login: checks DB for email -> if missing, returns 404 {code: "USER_NOT_FOUND"} so UI routes to Register; wrong password -> 401 {code: "INVALID_PASSWORD"}; valid -> returns access/refresh JWT + authoritative DB role.
-  - Also: POST /api/v1/auth/refresh, GET /api/v1/auth/me, POST /api/v1/auth/device/bind, POST /api/v1/auth/logout, POST /api/v1/auth/remote-logout/{target_user_id}.
-- RBAC (app/rbac.py): 6 roles (super_admin, admin, dispatcher, rider, customer, auditor), deny-by-default PERMISSION_MATRIX, assert_same_org, ownership checks in routers (rider only sees assigned orders & own GPS; customer only sees own orders & assigned rider GPS during active statuses only).
+Step 6 — Collect real data & evaluate:
+- Run GPS simulator on real roads, then 20-50 real test deliveries across hours.
+- Build export script from dispatch_decision_logs, assignment_outcomes,
+  status_events, and location_pings.
+- Time-split eval against routing-API ETA & constant-speed baseline.
+- Replay identical orders through greedy, OR-Tools, and OR-Tools + ML; promote
+  only if it wins on held-out and shadow data.
 
-All REST Endpoints Implemented:
-- Auth: /api/v1/auth/{register,login,refresh,me,device/bind,logout,remote-logout/{id}}
-- Orgs/Admin: GET/POST /api/v1/orgs, PATCH /api/v1/orgs/settings (dispatch_mode, auto_assign_enabled, location_retention_days), GET/POST /api/v1/users, PATCH /api/v1/users/{id}/role, GET/POST /api/v1/vehicles, GET /api/v1/riders, POST /api/v1/riders/shift
-- Orders: GET/POST /api/v1/orders, GET/PATCH /api/v1/orders/{id}, POST /api/v1/orders/{id}/assign (logs mode="manual" to dispatch_decision_logs), POST /api/v1/orders/{id}/cancel, POST /api/v1/orders/{id}/proof/upload-url, POST /api/v1/orders/{id}/proof, POST /api/v1/orders/{id}/status (strict state machine app/state_machine.py, 409 on invalid jump, requires PoD & COD confirmation for DELIVERED, flags anomaly_flag if delivered > 150 m from drop), GET /api/v1/orders/{id}/tracking (stops exposing rider GPS after terminal status)
-- Locations: POST /api/v1/locations/batch (on-shift only, dedupes rider_id+seq, updates Redis/memory cache, returns 50 m geofence suggestions ARRIVED_PICKUP/ARRIVED_DROP, broadcasts over WS), GET /api/v1/locations/latest (computes stale_gps_alert > 60 s), GET /api/v1/locations/riders/{id}/history
-- Dispatch (Manual + AI/ML): GET /api/v1/dispatch/model-info, GET /api/v1/dispatch/logs (filters: mode, order_id), POST /api/v1/dispatch/suggest, POST /api/v1/dispatch/auto-assign, POST /api/v1/dispatch/approve
-- Notifications & SOS: GET /api/v1/notifications (org-scoped for admins/dispatchers/auditors, self-scoped for riders/customers), POST /api/v1/notifications/sos (persists critical SOS with rider GPS, writes audit_logs, broadcasts over WS), POST /api/v1/notifications/{id}/read, POST /api/v1/notifications/read-all
-- Audit: GET /api/v1/audit, PUT/PATCH/DELETE /api/v1/audit/{id} (always returns 403)
-- Reports: GET /api/v1/reports/summary, GET /api/v1/reports/export.csv (admin/super_admin/auditor only)
-- Privacy: GET /api/v1/privacy/export, DELETE /api/v1/privacy/me (anonymizes user + orders, revokes token), POST /api/v1/privacy/retention/purge
+Step 7 — Polish:
+- Code-split Vite JS bundle (currently ~805 kB single chunk).
+- Add Playwright browser E2E tests.
+- Run k6 load tests against the deployed server.
+- Add daily cron calling POST /api/v1/privacy/retention/purge.
+- Document in README that FCM, SMS, and email are still simulated (`sent_simulated`).
+- Shared Redis rate limiter & WS pub/sub loop (only needed when scaling >1 API replica).
+- Add internal service auth token for dispatch/server.py if exposed outside private net.
+- Optional: shift_started_at DB column for exact shift hours (currently approximated
+  from earliest active order created_at today).
 
-Simulated / Incomplete Backend Services:
-- services/storage.py: Generates real S3 pre-signed URLs via boto3 ONLY when s3_endpoint_url is set and app_env != "test"; otherwise returns a mock URL. Not tested against LocalStack or real S3.
-- services/notifications.py: Only writes DB rows with status="sent_simulated". No real FCM, AWS SNS, or AWS SES integration yet.
-- app/geo.py: Uses straight-line Haversine distance and fixed 25 km/h speed for ETA — NO real road-network routing (OSRM/Mapbox/Google Directions) or live traffic/weather APIs.
-- app/services/redis_store.py: Works with Redis if running, falls back silently to in-memory dict. No Redis pub/sub subscriber loop.
-- app/security.py: Rate limiting is in-memory per process (InMemoryRateLimiter), not distributed Redis rate limiting.
-- app/main.py: No OpenTelemetry tracing exporter wired despite packages in requirements.txt.
-- Seed script (scripts/seed.py): Seeded e:\delivery\backend\dispatchlive.db with 1 org (metro-express), 6 roles, 10 riders, 10 vehicles, 30 orders (password: Dispatch@123!).
-- GPS simulator (scripts/gps_simulator.py): Fetches OSRM road route from public router.project-osrm.org with linear interpolation fallback; sends batched pings via HTTP. Not yet executed live against running API.
+Step 8 — REQUIRED (NOT OPTIONAL):
+- Build and run a Genetic Algorithm (GA) or Large Neighborhood Search (LNS)
+  comparison benchmark against OR-Tools on identical simulated/logged orders
+  (total cost, on-time %, solve time, 0 eligibility.py violations).
 
-Backend Automated Tests (VERIFIED):
-- All 11 test functions across 10 files pass (test_audit_immutability, test_auth_register, test_dispatch_integration, test_location_tracking, test_notifications_sos, test_orders_state_machine, test_permissions, test_reports_privacy, test_security_idor).
-- Previous full coverage run before auth/SOS additions was 70%.
-- All tests run on SQLite only, NOT PostgreSQL+PostGIS or real Redis.
-
-================================================================
-3. AI/ML DISPATCH ENGINE (dispatch/) — WHAT IS ACTUALLY IMPLEMENTED
-================================================================
-- Decision: Train locally ($0 SageMaker training cost) and deploy inside the existing ECS Fargate dispatch container ($0 extra SageMaker endpoint bill). Documented in docs/AIML_DISPATCH.md.
-- Learning Paradigm: Supervised Learning (NOT reinforcement learning).
-- Algorithm (dispatch/train_model.py): Dual scikit-learn HistGradientBoostingRegressor models trained on 1,000,000 synthetic (order, rider) rows (900,000 train / 100,000 test, float32, trained in 41.3 s).
-- Artifact: dispatch/model/rider_ranker.joblib (hgb-dispatch-v2.0-1m, 621.9 KB).
-- 13 input features: dist_to_pickup_km, pickup_to_drop_km, traffic_factor, weather_factor, urgency_level (0-4), is_fragile, needs_cold_chain, rider_trust_score, rider_active_load, cod_utilization, battery_or_fuel_pct, shift_remaining_pct, vehicle_type_match.
-- Metrics on 100k synthetic test rows:
-  - Suitability Score (0-100): R^2 = 0.9819, MAE = 1.823
-  - ETA (minutes): R^2 = 0.9942, MAE = 2.121 min
-- Hard constraint guardrails (dispatch/engine.py): Before ML scoring, deterministically filters out riders who are off-shift, lack cold storage, have trust_score < 0.75 for fragile orders, exceed weight/volume capacity, exceed COD cap, or exceed remaining shift hours. Returns alternatives and rejected_riders ("why not others?").
-- FastAPI wrapper (dispatch/server.py): GET /healthz, GET /model-info, POST /suggest on port 8001.
-- BIG HONEST LIMITATION: Training data is 100% synthetic (generated from formulas + Gaussian noise). It works as an end-to-end ML pipeline for demos, NOT real-world accuracy. Uses Haversine distance, NOT real road distance/traffic/weather, and does NOT do multi-stop OR-Tools VRP route optimization yet (OR-Tools was removed from requirements.txt).
-- Backend integration: services/dispatch_client.py calls http://dispatch:8001/suggest, and silently falls back to importing dispatch/engine.py in-process if the HTTP service isn't running.
-
-================================================================
-4. FRONTEND UI (web/) — WHAT IS ACTUALLY IMPLEMENTED VS MOCKED
-================================================================
-Tech & Build Status:
-- React 18.3.1 + TypeScript 5.6.2 + Vite 5.4.9 + Leaflet 1.9.4 + Recharts 2.13.0 + lucide-react.
-- Build verified: tsc && vite build succeeds with 0 errors (bundle 826.81 kB JS / 231.29 kB gzip — needs code-splitting).
-- npm audit: 4 vulnerabilities reported (2 moderate, 1 high, 1 critical — includes deprecated recharts@2.15.4).
-- Mobile ready: PWA manifest.json, viewport/theme/safe-area meta tags, 100dvh, env(safe-area-inset-*), min-width: 0 + button/chip wrapping across 360px-480px screens, vite.config.ts server.host = true proxying /api and /ws to http://127.0.0.1:8000 (accessible on LAN at http://192.168.1.3:5173).
-
-REAL (Database/Backend-Connected) Parts of the UI:
-1. Auth (AuthPage.tsx, App.tsx):
-   - POST /api/v1/auth/login (404 redirects to Register with email pre-filled)
-   - POST /api/v1/auth/register (saves user + role + rider profile to SQLite DB)
-   - GET /api/v1/auth/me (restores session on refresh & routes strictly by DB role)
-   - POST /api/v1/auth/logout (revokes token version)
-2. SOS & Notifications (RiderApp.tsx, AdminApp.tsx, CustomerApp.tsx, App.tsx):
-   - Prominent red SOS button in Rider header (visible on all screens) sends POST /api/v1/notifications/sos with browser Geolocation GPS (fallback to mock rider lat/lng) + message + vibration + confirmation banner.
-   - All 3 roles poll GET /api/v1/notifications every 5 seconds.
-   - Notification Bell opens a working drawer in all 3 roles with unread badges, SOS Google Maps link, Acknowledge SOS (POST /api/v1/notifications/{id}/read), and Mark all read (POST /api/v1/notifications/read-all).
-
-STILL MOCKED (In-Memory src/data/mockData.ts — NOT Connected to Backend Yet!):
-- ALL orders, riders, vehicles, earnings, reports, RBAC matrix, and dispatch/audit logs in the UI live in React useState seeded from mockData.ts!
-- Specifically, these UI actions do NOT call the FastAPI backend yet:
-  - Customer Create Order (does not call POST /api/v1/orders)
-  - Customer Live Tracking (static marker + straight line between pickup/drop, NO real GPS stream, NO WebSocket, NO road route polyline, OTP/rating/tip don't hit backend)
-  - Rider Shift toggle (does not call POST /api/v1/riders/shift), Accept / Advance Order / Failed (does not call /orders/{id}/status or /proof), EV battery / COD gauge / Earnings (hardcoded mock), Offline queue (visual toggle only — no real IndexedDB queue)
-  - Admin Manual Assign (updates local state only, does not call POST /api/v1/orders/{id}/assign)
-  - Admin AI Auto-Allot (runs a tiny JavaScript heuristic scoreRiderLocal inside App.tsx, does NOT call POST /api/v1/dispatch/auto-assign or use the Python hgb-dispatch-v2.0-1m model!)
-  - Admin Dispatch Rules / Mode toggle (does not call PATCH /api/v1/orgs/settings)
-  - Admin Allocation & Audit Log (shows local React array, does not call GET /api/v1/dispatch/logs or GET /api/v1/audit)
-  - Admin Reports, Riders Force Logout, Live Map, RBAC matrix (all local/mock; Force Logout doesn't call POST /api/v1/auth/remote-logout/{id})
-  - Admin has no "Create Order" modal and no "Customers" page yet
-  - Rider cannot see/upload real PoD photo or capture signature
-  - No real IRL route selector (Leaflet draws a straight line [pickup, drop], NOT real road paths via OSRM/Google/Mapbox Directions with alternative routes, live traffic segments, turn-by-turn distances, or real ETA!).
-
-================================================================
-5. INFRASTRUCTURE, CI/CD & CLOUD READINESS — GAPS & UNTESTED ITEMS
-================================================================
-- Docker Compose: docker-compose.yml (PostGIS 16, Redis 7, LocalStack 3.8, dispatch, api, web) and docker-compose.single-ec2.yml (Caddy TLS proxy). NEVER BUILT OR RUN (no Docker CLI locally).
-- Terraform (infra/terraform/): Modular skeletons (vpc, database, cache, auth, storage, compute, edge, observability, envs/dev, envs/prod). GAPS:
-  - envs/{dev,prod}/main.tf still have placeholder REPLACE_WITH_ECR_API_IMAGE / REPLACE_WITH_ECR_DISPATCH_IMAGE.
-  - Compute module only defines the api ECS service — missing the dispatch ECS service definition, ALB HTTPS listener/ACM cert, IAM task execution role Secrets Manager permissions, and frontend hosting (S3 + CloudFront or ECS web service).
-  - Missing Terraform outputs, remote state backend (S3+DynamoDB), and Route53 DNS.
-  - Database module sets engine = "postgres" 16.3 (PostGIS extension enabled via Alembic migration) — never validated with terraform validate or terraform plan.
-- CI/CD (.github/workflows/ci-cd.yml): Does not include the web build/audit/push step anymore (was removed earlier and never re-added when web/ was rebuilt). Also Bandit/pip-audit/Trivy never executed.
-- Load test (loadtest/k6_location_pings.js): Written, never run.
-- Missing IRL route-selector cloud pieces:
-  1. Real road routing service integration (OSRM / OpenRouteService / GraphHopper / Mapbox Directions / Google Directions) returning multiple alternative road routes (fastest, shortest, avoid traffic/tolls, eco), real GeoJSON road polylines, road distance, and live ETA.
-  2. Address geocoding & autocomplete (Nominatim / Photon / Mapbox Geocoding) + draggable map pins so users can pick real places anywhere.
-  3. Live traffic & weather API integration (feeding real traffic_factor and weather_factor into both route selection AND the ML dispatch engine).
-  4. Real multi-device GPS streaming (browser Geolocation / mobile GPS -> POST /api/v1/locations/batch -> Redis pub/sub -> WebSocket /ws/live -> smooth animated marker gliding on the map).
-  5. Connecting every single button in web/ to the real backend API + WebSocket + PostgreSQL/PostGIS in the cloud.
-  6. Actual cloud deployment (cheapest practical IRL setup for a project: single EC2/Lightsail/Railway/Render + managed Postgres/PostGIS + Redis + Cloudflare/Caddy HTTPS OR AWS ECS+RDS+CloudFront per docs/COST.md ~$122/mo dev, ~$505/mo prod — vs single-EC2 ~$12-15/mo). Note: HTTPS/WSS is mandatory on mobile browsers for real GPS (navigator.geolocation)!
-
-================================================================
-6. LIVE TRAFFIC MAP & EXACT 5-PILLAR RIDER/VEHICLE SELECTION REQUIREMENTS
-================================================================
-A. Live Map & Real-Time Traffic Visualization (TARGET REQUIREMENT)
-- The live map must show REAL road-level traffic congestion (green / amber / red corridors and WHERE TRAFFIC IS THE MOST / hotspots), alternative routes with live ETAs, rider positions moving smoothly in real time, and pickup/drop pins.
-- Current status: MISSING — web/src/ui/MapView.tsx currently only toggles a single hardcoded dashed orange line on OpenStreetMap tiles. No real traffic tile layer (e.g. TomTom Traffic, HERE, Mapbox Traffic, or Google Maps JS), no live congestion heatmap, and no real OSRM/Mapbox road-polyline route selector exist yet.
-
-B. Required Rider & Vehicle Selection Criteria (Exact 5-Pillar Matrix + Honest Status)
-
-1. PACKAGE CHARACTERISTICS
-- Weight and Dimensions: Small parcels, food, and groceries -> two-wheelers (bikes/EV scooters); bulky items (furniture/appliances) -> three-wheeler tempos, mini-trucks (e.g. Tata Ace), vans.
-  STATUS: PARTIAL — Backend/engine checks weight_kg and volume_m3 against capacity_kg and capacity_vol. MISSING: explicit length x width x height dimensions, furniture/appliance bulky vehicle class mapping in backend vehicles table, and tempo / tata_ace seeded vehicle types.
-- Fragility and Special Handling: Delicate items, cakes, or liquids -> vehicles with secure storage boxes or closed cargo cabins rather than open-bag bike deliveries.
-  STATUS: PARTIAL — fragile boolean checks trust_score >= 0.75 in dispatch/engine.py. MISSING: backend closed_box / covered_cabin vehicle column & hard constraint preventing open-bag bikes from taking fragile/cake/liquid orders (closedBox currently only exists in UI mock data).
-- Temperature Control: Perishables, frozen foods, or medicines -> insulated bags or refrigerated vans.
-  STATUS: IMPLEMENTED (basic) — temp_control requires vehicle.cold_chain == True as a hard constraint in dispatch/engine.py. MISSING: distinguishing insulated bag (chilled) vs active refrigerated van (frozen/pharma temp range e.g. -18C vs 2-8C).
-
-2. LOCATION AND ROUTE FACTORS
-- Proximity to Pickup: Assign the rider closest to the restaurant, dark store, or warehouse to minimize pickup wait times.
-  STATUS: IMPLEMENTED (Haversine only) — dist_to_pickup_km calculated straight-line (top feature in ML model). MISSING: real road-network distance & drive time (OSRM/Mapbox/Google matrix) and pickup prep/wait time estimates.
-- Road Conditions and Accessibility: Narrow lanes, congested markets, or heavy traffic favor two-wheelers; highway or bulk inter-city routes require four-wheelers.
-  STATUS: MISSING — No road-class / lane-width / zone accessibility data or congestion-aware vehicle routing rule in backend or ML engine.
-- Batching and Route Optimization: Group multiple same-direction orders ("order batching") for a single rider whose vehicle has enough capacity.
-  STATUS: MISSING — dispatch/engine.py assigns orders greedily one-by-one (tracking assigned_count / remaining capacity), NOT true multi-stop VRP/pickup-and-delivery batching (OR-Tools was removed from requirements.txt).
-
-3. TIME AND URGENCY
-- Delivery Window: Hyperlocal / quick-commerce (10-30 min) relies almost exclusively on two-wheelers for speed and agility; standard e-commerce uses larger vans making multi-stop milk runs.
-  STATUS: PARTIAL — urgency (low/normal/high/urgent/critical) exists and affects ML score & sorting. MISSING: explicit hard policy mapping 10-30 min hyperlocal windows to two-wheelers and time-windowed milk-run scheduling for standard deliveries.
-- Traffic and Weather: Peak rush hour or heavy rain -> factor in slower speeds, prioritize covered vehicles for sensitive parcels, adjust rider incentive zones.
-  STATUS: PARTIAL — traffic_factor and weather_factor are manual numeric parameters affecting speed/ETA in dispatch/engine.py. MISSING: live traffic/weather API feed, backend weather_sensitive field + covered-vehicle hard rule, and dynamic surge/incentive zone pricing & demand heatmaps.
-
-4. DELIVERY PARTNER FACTORS
-- Vehicle Type and Capacity: Riders register their specific vehicle (bicycle, bike, EV scooter, commercial van), and system only sends orders fitting their payload limit.
-  STATUS: PARTIAL — vehicles table stores vehicle_type, capacity_kg, capacity_vol, cold_chain linked 1:1 to riders. MISSING: rider self-service vehicle registration UI, payload dimensions, and closed_box / covered / insulated equipment flags in DB.
-- Active Status and Shift Limits: Check logged-in / on-shift status, remaining battery/fuel range (especially for EV fleets), and proximity to end of shift.
-  STATUS: PARTIAL — on_shift and shift_hours_limit enforced in dispatch/engine.py; battery_pct is an ML feature. MISSING: converting battery_pct into estimated km range and enforcing a hard constraint range_km >= trip_distance_km (+ return margin), and tracking real shift_started_at in DB.
-- Performance and Ratings: High-value items, COD orders, or priority customers -> assign riders with higher completion rates and low cancellation histories.
-  STATUS: PARTIAL — Single trust_score column used for fragile filter & ML ranking. MISSING: separate DB fields & live calculation for rating, completion_rate, cancellation_rate, plus order.declared_value / is_priority_customer gating rules.
-
-5. COST AND COMPLIANCE
-- Fuel and Operating Cost: Pick the smallest, most cost-effective vehicle capable of the job (e.g. EV two-wheelers for short trips) to keep per-delivery costs low.
-  STATUS: PARTIAL — dispatch/engine.py outputs rough estimated_cost_inr (total_km * 12 + 25) and vehicle_type_match feature. MISSING: per-vehicle-type cost-per-km / base fare table in DB and cost minimization as an explicit objective (preferring EV/smaller vehicles over vans/trucks whenever eligible).
-- Cash-on-Delivery (COD) Limits: Cap on how much cash a rider can carry; block new COD orders once cap is hit until cash is deposited.
-  STATUS: IMPLEMENTED (basic) — Hard constraint (current_cod + order_cod) > cod_cap blocks COD orders in dispatch/engine.py; cod_ledger table records collections. MISSING: real cash deposit / settlement endpoint + admin approval UI to reset rider.current_cod, and real-time COD cap alert triggers in backend.
-
-================================================================
-7. QUESTIONS & AUDIT CHECKLIST FOR CLAUDE
-================================================================
-1. Prioritize turning this from a half-wired demo (real Auth + real SOS/Notifications, mocked Orders/Map/AI UI) into a 100% live, cloud-deployed IRL route-selector & dispatch app.
-2. Recommend the cheapest reliable cloud hosting path (single-EC2 Docker Compose vs ECS Fargate + RDS + ElastiCache vs Railway/Render/etc.) with HTTPS/WSS so phones can use real GPS (navigator.geolocation requires HTTPS on mobile browsers!).
-3. Design real live traffic layers + congestion hotspots ("where traffic is the most") + multi-route selection (comparing free/low-cost TomTom / OpenRouteService / OSRM / Mapbox / Google tiers suitable for a project).
-4. Review how to upgrade models.py, dispatch/engine.py, dispatch/train_model.py, and web/ to enforce EVERY missing constraint in Section 6B above (dimensions, closed_box/covered/insulated, weather_sensitive, declared_value, is_priority_customer, battery_range_km, completion_rate, cancellation_rate, per-vehicle cost table, COD settlement flow, and true OR-Tools order batching).
-5. Ensure every manual AND AI auto-allotment logs: exact winning rider + vehicle + route chosen + traffic/weather snapshot + cost breakdown + feature snapshot + why every other rider/vehicle was skipped.
-6. Review security gaps before going public (SECRET_KEY rotation, allow_admin_self_register=False in prod, real Cognito JWKS or hardened JWT, Redis rate limiter, Redis pub/sub WS fan-out, real S3 pre-signed URLs, npm audit fixes, Postgres RLS verification).
-7. Check Terraform modules/compute gaps (missing dispatch ECS service, ALB HTTPS listener/ACM cert, Secrets Manager injection, S3/CloudFront for web) and fix .github/workflows/ci-cd.yml (re-add web build/audit/push).
-8. Define a clean realistic-data plan to gradually replace synthetic hgb-dispatch-v2.0-1m data with real collected delivery records.
+Also note: if moving off single-EC2 later to full ECS/RDS/WAF, complete the
+Terraform skeleton modules in infra/terraform/.
+================================================================================
+END
+================================================================================

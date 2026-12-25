@@ -234,6 +234,24 @@ def solve_dispatch(
     }
     weather_snapshot = {"factor": weather_factor, "source": "open_meteo_or_default", "recorded_at": now_iso}
 
+    if not orders:
+        return {
+            "solver": "no-pending-orders",
+            "solver_used": "no-pending-orders",
+            "fallback_reason": None,
+            "matrix_source": "empty",
+            "matrix_cache_hit": False,
+            "includes_live_traffic": False,
+            "ortools_available": HAS_ORTOOLS,
+            "routes": {},
+            "model_version": model_version,
+            "ml_loaded": artifact is not None,
+            "traffic_factor": traffic_factor,
+            "weather_factor": weather_factor,
+            "suggestions": [],
+            "unassigned": [],
+        }
+
     ortools_result: dict[str, Any] | None = None
     fallback_reason: str | None = None
     if force_greedy:

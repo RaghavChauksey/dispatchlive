@@ -25,6 +25,18 @@ export interface TrafficHotspot {
   level: "severe" | "moderate" | "clear";
 }
 
+export interface TrafficIncident {
+  id: string;
+  lat: number;
+  lng: number;
+  description: string;
+  from_road?: string | null;
+  to_road?: string | null;
+  severity: "major" | "moderate" | "minor";
+  delay_min: number;
+  icon_category?: number;
+}
+
 export const RIDER_COLORS = [
   "#2563eb", // blue
   "#e11d48", // rose
@@ -65,6 +77,7 @@ interface Props {
   selectedRouteId?: string | null;
   onSelectRoute?: (routeId: string) => void;
   hotspots?: TrafficHotspot[];
+  incidents?: TrafficIncident[];
   showHotspots?: boolean;
   trafficTileUrl?: string | null;
   riderIds?: string[];
@@ -84,6 +97,7 @@ export function MapView({
   selectedRouteId,
   onSelectRoute,
   hotspots = [],
+  incidents = [],
   showHotspots = false,
   trafficTileUrl = null,
   riderIds,
@@ -147,6 +161,22 @@ export function MapView({
           weight: 2,
         })
           .bindPopup(`<b>${h.label}</b><br/>Avg ${h.avg_speed_kmh} km/h • Ratio ${h.traffic_ratio}x (${h.level})`)
+          .addTo(group);
+      }
+      for (const inc of incidents) {
+        const color = inc.severity === "major" ? "#b91c1c" : inc.severity === "moderate" ? "#d97706" : "#ca8a04";
+        L.circleMarker([inc.lat, inc.lng], {
+          radius: 7,
+          color: "#ffffff",
+          fillColor: color,
+          fillOpacity: 0.95,
+          weight: 2,
+        })
+          .bindPopup(
+            `<b>⚠ ${inc.description}</b><br/>` +
+              `${inc.from_road ? `${inc.from_road}${inc.to_road ? ` → ${inc.to_road}` : ""}<br/>` : ""}` +
+              `Severity: ${inc.severity.toUpperCase()}${inc.delay_min > 0 ? ` • +${inc.delay_min} min delay` : ""}`
+          )
           .addTo(group);
       }
     }
@@ -243,7 +273,7 @@ export function MapView({
         pin.addTo(group);
       }
     }
-  }, [orders, focusOrder, customerRiderPin, routes, selectedRouteId, onSelectRoute, onSelectOrder, hotspots, showHotspots, riderIds, selectedRiderId, riderNames]);
+  }, [orders, focusOrder, customerRiderPin, routes, selectedRouteId, onSelectRoute, onSelectOrder, hotspots, incidents, showHotspots, riderIds, selectedRiderId, riderNames]);
 
   // Smoothly animated rider marker gliding (~900ms lerp between GPS updates)
   useEffect(() => {
