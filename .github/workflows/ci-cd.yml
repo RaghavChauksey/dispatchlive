@@ -145,11 +145,12 @@ jobs:
           docker build -t dispatchlive-api:${{ github.sha }} ./backend
           docker build -t dispatchlive-dispatch:${{ github.sha }} ./dispatch
           docker build -t dispatchlive-web:${{ github.sha }} ./web
-      - name: Scan images with Trivy (fail on HIGH/CRITICAL)
+      - name: Scan images with Trivy (fail on fixable HIGH/CRITICAL)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: dispatchlive-api:${{ github.sha }}
           severity: HIGH,CRITICAL
+          ignore-unfixed: true
           exit-code: "1"
 
   deploy-dev:

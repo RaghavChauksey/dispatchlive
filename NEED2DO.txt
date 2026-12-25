@@ -33,13 +33,13 @@ DONE LOCALLY (UNCOMMITTED — READY TO PUSH)
 ----------------------------------------------------------------
 REMAINING TO-DO
 ----------------------------------------------------------------
-IMMEDIATE:
-[ ] Commit & push uncommitted local changes (incl. migration 0008 & ci-cd.yml) and
-    confirm ALL GitHub Actions jobs pass (incl. container-scan with trivy v0.36.0)
-[x] Old chat-shared TomTom key revoked
-[ ] TomTom Developer Portal: IP-restrict server TOMTOM_API_KEY and add a separate
-    domain-restricted TOMTOM_TILE_API_KEY in backend/.env
-[ ] Redact/lower httpx INFO logs so `?key=...` query param is never logged
+IMMEDIATE / REMINDER:
+[!] PROTECT API & KEYS (KEEP AT TOP — DO NOT SKIP):
+    [ ] TomTom Developer Portal: IP-restrict server TOMTOM_API_KEY (once deployed)
+    [ ] TomTom Developer Portal: create separate domain-restricted TOMTOM_TILE_API_KEY
+        for browser map tiles and add it to backend/.env
+    [ ] Keep httpx/httpcore log level at WARNING (done in main.py — push pending)
+    [ ] Add internal auth token header between backend and dispatch/server.py before prod
 [ ] Mobile LAN dev testing: switch Wi-Fi R001 Public -> Private + allow TCP 5174
 
 STEP 4 — DEPLOY (LIVE HTTPS):
