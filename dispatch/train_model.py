@@ -148,10 +148,11 @@ def train_and_save(n_samples: int = 1_000_000) -> dict:
 
     meta = {
         "version": version,
+        "data_origin": "baseline-synthetic",
         "learning_paradigm": "Supervised Learning (not Reinforcement Learning)",
         "algorithm": "scikit-learn HistGradientBoostingRegressor (dual: suitability score + ETA)",
         "training_strategy": "Trained locally on 1M synthetic rows ($0 SageMaker cost); deployed in-container",
-        "warning": "Synthetic training metrics validate the pipeline only — NOT real-world accuracy.",
+        "warning": "baseline-synthetic: Synthetic training metrics validate the pipeline only — NOT real-world accuracy.",
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "training_seconds": elapsed_sec,
         "samples": n_samples,

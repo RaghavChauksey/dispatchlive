@@ -1,5 +1,6 @@
 {
   "version": "hgb-dispatch-v3.0-1m",
+  "data_origin": "baseline-synthetic",
   "learning_paradigm": "Supervised Learning (not Reinforcement Learning)",
   "algorithm": "scikit-learn HistGradientBoostingRegressor (dual: suitability score + ETA)",
   "training_strategy": "Trained locally on 1M synthetic rows ($0 SageMaker cost); deployed in-container",

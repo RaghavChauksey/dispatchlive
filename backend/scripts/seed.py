@@ -1,5 +1,6 @@
 """Idempotent seed script: 1 org, all 6 roles, 10 riders, vehicles, 30 orders, initial GPS & audit logs."""
 import asyncio
+import os
 import random
 from datetime import datetime, timedelta, timezone
 
@@ -10,7 +11,9 @@ from app.models import AuditLog, LocationPing, Order, Organisation, Rider, Role,
 from app.rbac import ROLES
 from app.security import encrypt_pii, hash_password
 
-DEMO_PASSWORD = "Dispatch@123!"
+DEMO_PASSWORD = os.getenv("SEED_DEMO_PASSWORD", "")
+if not DEMO_PASSWORD:
+    raise RuntimeError("Set SEED_DEMO_PASSWORD before running scripts/seed.py (never seed default passwords in prod).")
 BASE_LAT = 12.9716
 BASE_LNG = 77.5946
 

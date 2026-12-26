@@ -1,8 +1,8 @@
 ================================================================================
 DISPATCHLIVE — COMPLETE BRIEFING FOR CLAUDE (GIVE2CLAUDE)
-Updated: 2026-12-24
+Updated: 2026-12-26
 Repository: https://github.com/RaghavChauksey/dispatchlive (branch: main)
-Last Pushed Commit: 4775ea3 (+ uncommitted local changes listed below)
+Last Pushed Commit: 6bcab14 (CI 5/5 GREEN) + uncommitted Steps 4-8 local prep
 ================================================================================
 
 NO SECRETS INCLUDED. Gitignored local files: backend/.env, DEMO_CREDENTIALS.txt,
@@ -13,23 +13,19 @@ backend/dispatchlive.db, .venv312/, node_modules/, dist/, .coverage.
 --------------------------------------------------------------------------------
 Multi-tenant, multi-role live delivery dispatch platform (Customer, Delivery
 Rider, Admin, Dispatcher, Super Admin, Auditor) using:
-- Backend: FastAPI + SQLAlchemy 2 (async) + Alembic 0001-0008 + WebSocket
+- Backend: FastAPI + SQLAlchemy 2 (async) + Alembic 0001-0009 + WebSocket
 - Dispatch/ML Engine: Python 3.12 + Google OR-Tools 9.15.6755 (PRIMARY solver)
-  + scikit-learn 1.10.0 HistGradientBoostingRegressor (1M synthetic baseline)
-- Frontend: React 18 + TypeScript + Vite 8.4.5 + Leaflet + Recharts 3
+  + LNS benchmark metaheuristic (`lns-pdptw-v1`)
+  + scikit-learn 1.10.0 HistGradientBoostingRegressor (1M synthetic baseline,
+    now explicitly labelled `baseline-synthetic` and running in shadow mode)
+- Frontend: React 18 + TypeScript + Vite 8.4.5 (code-split) + Leaflet + Recharts 3
 - Infra configs: docker-compose.yml, docker-compose.single-ec2.yml, Caddyfile,
   GitHub Actions CI/CD, Terraform skeletons (not yet applied to AWS)
-
-Live local dev servers (running right now to avoid unrelated port-8000 forward):
-- Backend:  http://127.0.0.1:8010 (AUTO_DISPATCH_ENABLED=true)
-- Web UI:   http://localhost:5174 (proxies /api and /ws -> 127.0.0.1:8010)
-- Phone LAN: http://192.168.1.11:5174 (requires Wi-Fi profile Private + port 5174
-  firewall rule; phone GPS requires HTTPS in Step 4)
 
 --------------------------------------------------------------------------------
 2. EVERYTHING COMPLETED & VERIFIED
 --------------------------------------------------------------------------------
-[DONE & PUSHED — 4775ea3]
+[DONE & PUSHED — 6bcab14 (GitHub Actions Run 51733432994: 5/5 JOBS GREEN)]
 - Security & Auth:
   * Public POST /api/v1/auth/register ALWAYS ignores client role -> customer.
   * Staff onboarding via SHA-256 hashed single-use StaffInvite tokens.
@@ -38,105 +34,102 @@ Live local dev servers (running right now to avoid unrelated port-8000 forward):
   * Deny-by-default RBAC matrix (6 roles, 24 perms) + org isolation + IDOR checks.
   * Immutable append-only audit_logs & assignment_outcomes (DB triggers + 405).
   * Demo credentials removed from AuthPage UI (stored in gitignored DEMO_CREDENTIALS.txt).
+  * httpx/httpcore log level set to WARNING so `?key=...` never leaks into logs.
+  * Multi-stage backend/Dockerfile + Trivy v0.36.0 scan green.
 - Step 0 (CI & Python 3.12):
-  * Local .venv312 (Python 3.12.10, ortools 9.15.6755).
-  * Fixed OR-Tools 9.15 Swig TypeError (VehicleVar.SetValues(eligible + [-1])).
-  * Fixed SQLAlchemy 2.1 postgres driver (postgresql:// -> postgresql+psycopg2:// in env.py).
-  * Fixed alembic.ini missing qualname + missing greenlet in requirements.txt.
-  * GitHub Actions run 51321132235: ALL 4 test/build jobs PASSED
-    (backend-sqlite-test, solver-ortools-test, postgres-rls-test 0001-0007, web-build-and-audit).
+  * Local .venv312 (Python 3.12.10, ortools 9.15.6755, scikit-learn 1.10.0).
+  * All 5 CI jobs green: backend-sqlite-test, solver-ortools-test,
+    postgres-rls-test (0001-0008), web-build-and-audit, container-scan.
 - Step 1 (OR-Tools primary decision-maker):
   * engine.py: OR-Tools (ortools-pdptw-cost-v2) is authoritative; dropped orders
-    stay unassigned (NO silent greedy override). Greedy only runs as labelled
-    fallback `greedy-fallback-<model_version>` with `fallback_reason`.
-  * Hardened solver dimensions: Weight, Volume, COD (paise), per-vehicle Time/
-    shift-hours (AddDimensionWithVehicleTransits + CumulVar(End).SetMax), soft
-    urgency SLAs, stop-by-stop eligibility.py verification.
-  *dispatch/tests/test_ortools_solver.py (7/7 passed, 34.34s):
-    - 3 nearby orders batched on 1 rider
-    - 6-order mix: OR-Tools ₹214.75/100% vs Greedy ₹310.61/100% (30.9% cheaper)
-    - 2-order tight SLA: OR-Tools ₹50.90/100% vs Greedy ₹88.74/50% (42.6% cheaper, +50pp on-time)
-    - Bulky, narrow-lane, single & cumulative COD cap enforced inside OR-Tools
-    - 2,000-scenario property test (1,000 OR-Tools + 1,000 greedy): 0 violations
+    stay unassigned. Greedy only runs as labelled fallback with `fallback_reason`.
+  * Hardened dims: Weight, Volume, COD (paise), per-vehicle Time/shift-hours,
+    soft urgency SLAs, stop-by-stop eligibility.py verification.
+  * 2,000-scenario fuzz property test: 0 eligibility violations.
 - Step 2 (Real road-time matrix + vehicle scaling + cache):
-  * routing_service.compute_road_matrix(): TomTom Matrix v2 (live traffic,
-    departAt="now") -> OSRM Table API -> Haversine fallback.
-  * Cached in memory by coordinates rounded to 3 decimals (~110m grid, 600s TTL).
-  * VEHICLE_TIME_SCALING in dispatch/eligibility.py: bikes lose far less in
-    traffic (0.20-0.50) than cars (1.00) & vans/trucks (1.15-1.30); enclosed
-    vehicles lose less in rain (0.35-0.50) than open 2-wheelers (0.75-0.85).
-    No double-counting when matrix includes live traffic.
-- Step 3 Backend (Auto-dispatch loop, 0007_auto_dispatch_offers.py):
-  * 25s batch loop (gated by AUTO_DISPATCH_ENABLED) + immediate `instant` trigger.
-  * Single-leader lock (Redis SET NX PX 25000, asyncio.Lock fallback).
-  * Rider offer flow (dispatch_offers table, 30s accept window, reject/timeout
-    re-runs solver excluding declined riders up to 3 attempts -> dispatcher alert).
-  * Pause Auto switch (/dispatch/pause): instant in-memory abort flag + DB flag.
-  * Safety gates -> suggest_queue (model_unavailable, solver_fallback_used,
-    low_confidence < 0.55, low_deadline_margin < 5m).
-  * Admin/super_admin-only manual override with required reason, anomaly_flag=True,
-    manual_override=True, DispatchDecisionLog + AuditLog.
-- Live Map & TomTom:
-  * Per-rider 12-color markers + matching polylines + white casing + clickable
-    legend + auto fitBounds.
-  * Verified live TomTom Routing (`tomtom-live`), Matrix v2 (`tomtom-matrix-live`
-    after departAt="now" fix), and Traffic Flow Tiles (HTTP 200).
-  * Open-Meteo live weather & OSM base tiles working.
+  * TomTom Matrix v2 (departAt="now") -> OSRM Table API -> Haversine fallback.
+  * Cached by rounded coordinates (3 decimals, 600s TTL).
+  * VEHICLE_TIME_SCALING in eligibility.py (bikes < cars < vans/trucks in traffic;
+    open 2-wheelers > enclosed vans in rain; no double-counting live traffic).
+- Step 3 (Auto-dispatch loop + UI, 0007_auto_dispatch_offers.py):
+  * 25s batch loop + instant trigger + single-leader lock (Redis / asyncio fallback).
+  * Rider offers (30s countdown modal, accept/reject/timeout + re-solve).
+  * Pause Auto (<2s in-memory abort + DB flag), Suggest Queue, Admin Override.
+- Live Map, TomTom, Incidents, Auto-Pricing (0008_order_estimated_price.py):
+  * Per-rider 12-color markers/polylines + live flow tiles + Traffic Incidents v5
+    + order refresh-route + separate browser TOMTOM_TILE_API_KEY.
+  * Server-side pricing: POST /api/v1/orders/quote + saved on order creation.
+  * Real S3 presigning fix in storage.py.
+  * Real ongoing rider load/hours in compute_active_rider_loads (incl. ASSIGNED).
+  * dispatch_client.py 30s circuit breaker (model-info 2,610 ms -> 8 ms).
 
-[DONE LOCALLY — UNCOMMITTED — VERIFIED]
-- Step 3 UI controls:
-  * AdminApp: Pause Auto / Resume Auto toggle, Run Tick button, Suggest Queue
-    panel, Admin Override mode with required reason, Override button on
-    ASSIGNED/ACCEPTED orders, manual_override/ai_suggest_gate log filter pills,
-    pending count & disabled tooltips on AI Suggest/Auto-Allot buttons,
-    busyAction loading states ("Thinking..."/"Allotting..."), unassigned orders
-    shown inside Dispatch Suggestions modal, labeled Create Order modal fields.
-  * RiderApp: polls pending offers every 5s while online; Incoming Delivery
-    Offer modal with live countdown timer, Accept, and Decline with reason.
-- CI fix (ci-cd.yml):
-  * aquasecurity/trivy-action@0.28.0 -> v0.36.0.
-  * deploy-dev / deploy-prod gated on vars.ENABLE_AWS_DEPLOY == 'true'.
-- Separate browser tile key:
-  * Added TOMTOM_TILE_API_KEY in config.py/.env.example/routing.py so browser
-    tiles don't expose server Routing/Matrix key (falls back to TOMTOM_API_KEY).
-- Real AWS S3 presigning fix (storage.py):
-  * Removed `and settings.s3_endpoint_url` gate so boto3 presigns real AWS S3
-    when S3_ENDPOINT_URL is empty. Verified with unit test.
-- Real ongoing rider load & shift hours (auto_dispatch.py + dispatch.py):
-  * Shared compute_active_rider_loads(db, org_id) sums active_orders,
-    current_load_kg, current_load_vol, and hours_used across ACTIVE_TRACKING_STATUSES
-    + "ASSIGNED" (caught and fixed missing "ASSIGNED" in test!).
-- TomTom Traffic Incidents & Route Refresh:
-  * GET /api/v1/routing/incidents (TomTom v5 incidentDetails, cached 180s).
-  * POST /api/v1/orders/{order_id}/refresh-route.
-  * Incident markers + Live Incidents sidebar + Refresh Route button in MapView/AdminApp.
-- Retrained & pinned scikit-learn==1.10.0:
-  * Retrained 1M-row model (631.0 KB, 31.8s, score MAE 1.75/R2 0.9878,
-    ETA MAE 2.72m/R2 0.9917 — SYNTHETIC ONLY). Zero InconsistentVersionWarnings!
-- Dispatch lag & stale state fixes:
-  * dispatch_client.py 30s circuit breaker (0.35s connect timeout): /model-info
-    latency dropped from 2,610 ms -> 8 ms!
-  * dispatch.py sets dispatch_queue_state="assigned" on assign/approve.
-  * engine.py returns solver_used="no-pending-orders" when orders list is empty.
-- Server-side Automatic Delivery Pricing (0008_order_estimated_price.py):
-  * POST /api/v1/orders/quote (customer/staff) + automatic pricing on every
-    POST /api/v1/orders using live fastest route + cheapest eligible vehicle class
-    + compute_trip_cost_breakdown().
-  * Live price preview cards in CustomerApp & AdminApp Create Order forms +
-    Price column in Orders table. (Local DB synced & 33 orders backfilled.)
-  * Verified live via proxy: 2kg parcel = ₹72.50 (ev_scooter, 7.5km, ~25m),
-    300kg bulky = ₹215.00 (tempo, 7.5km, ~25m), both tomtom-live.
-- vite.config.ts: reads VITE_API_TARGET and VITE_PORT for side-by-side dev ports.
-
-Test summary:
-- dispatch/tests/test_ortools_solver.py: 7/7 passed (34.34s, 0 sklearn warnings)
-- backend/tests/test_quick_cleanup.py: 2/2 passed (3.47s)
-- backend/tests/test_auto_dispatch_loop.py, test_dispatch_integration.py, test_routing.py: 7/7 passed
-- web/ npm run build: 0 errors (1.35s, dist/assets/index-Cxppr-R-.js ~805 kB)
-- alembic upgrade head --sql (PG 0001-0008): clean through COMMIT;
+[DONE LOCALLY — NON-AWS PREP COMPLETE (UNCOMMITTED)]
+- Step 4 code prep:
+  * DISPATCH_INTERNAL_TOKEN (`X-Dispatch-Token`, `hmac.compare_digest`) wired in
+    dispatch/server.py (v3.1.0), backend/app/config.py, dispatch_client.py,
+    .env.example, docker-compose.single-ec2.yml. Verified 401/200 in pytest.
+  * Removed hardcoded `Dispatch@123!` from README.md, backend/scripts/seed.py,
+    backend/scripts/gps_simulator.py, loadtest/k6_location_pings.js (env-required).
+    Secret scan across tracked files: 0 hits for password or TomTom key prefix.
+  * RiderApp.tsx: wired real browser `fetch(upload_url, {method:"PUT", body:file})`
+    when `!upload_url.includes("mock=true")`.
+  * PrivacyModal.tsx (new): linked on AuthPage & RiderApp Profile; explicit rider
+    GPS consent modal required before toggling shift ONLINE (localStorage-persisted).
+- Step 5 ML re-scope + model registry (0009_model_versions_shadow.py):
+  * Labelled `hgb-dispatch-v3.0-1m` as `baseline-synthetic` across
+    dispatch/model/model_meta.json, train_model.py, engine.py, AdminApp.tsx,
+    and auto-seeded model_versions row.
+  * Dropped synthetic suitability as a decision input (greedy ranks by cost/ETA).
+  * ML ETA runs in shadow mode by default (`use_ml_eta_in_solver=False`); writes
+    `shadow_prediction` JSON (`ml_eta_min` vs `baseline_eta_min`, delta, origin)
+    on `dispatch_decision_logs`.
+  * `model_versions` ORM table + Postgres RLS policy + endpoints:
+    GET /api/v1/dispatch/models, POST /api/v1/dispatch/models,
+    POST /api/v1/dispatch/models/{id}/promote,
+    POST /api/v1/dispatch/models/{id}/rollback (all mutations audited).
+  * Local `backend/dispatchlive.db` synced with `shadow_prediction` & `model_versions`.
+- Step 6 offline export & evaluation tooling:
+  * backend/scripts/export_training_data.py: exports dispatch_decision_logs,
+    assignment_outcomes, status_events, location_pings to JSONL + CSV + manifest.json.
+  * dispatch/evaluate_models.py: chronological train/test split ETA evaluation
+    (MAE, P90 absolute error, bias) vs routing-API ETA & constant-speed 28 km/h
+    baselines (flags `ship_recommended: False` if ML doesn't beat routing API), plus
+    order replay comparing greedy, OR-Tools, and OR-Tools + ML ETA.
+  * Pipeline replay check (12 orders, 6 riders, traffic=1.25, 0 violations):
+    - Greedy (standalone ETA): Rs 866.25 (Rs 72.19/order)
+    - OR-Tools:                Rs 389.57 (Rs 32.46/order, 83.3% on-time)
+    - OR-Tools + synthetic ML: Rs 536.50 (Rs 44.71/order, 25.0% on-time)
+    (Confirms why `baseline-synthetic` MUST remain in shadow mode!)
+- Step 7 non-AWS polish:
+  * Vite bundle code-split (`React.lazy` in App.tsx + `manualChunks` in vite.config.ts):
+    dist/assets/index.js 23.19 kB (gzip 7.64 kB) — down from ~805 kB single chunk!
+    AdminApp 42.06 kB | CustomerApp 21.74 kB | RiderApp 20.16 kB | MapView 13.84 kB
+    react-vendor 142.04 kB | leaflet 148.28 kB | recharts 398.21 kB (all < 500 kB).
+  * README.md updated with SEED_DEMO_PASSWORD & explicit Simulated Channels Note
+    (FCM/SMS/email are `sent_simulated`).
+- Step 8 — REQUIRED (NOT OPTIONAL) LNS vs OR-Tools benchmark:
+  * dispatch/metaheuristic_benchmark.py: full Large Neighborhood Search PDPTW
+    solver (`lns-pdptw-v1`) reusing `dispatch/eligibility.py` (random, Shaw
+    proximity, and route-level destroy + cheapest feasible insertion repair).
+  * dispatch/tests/test_lns_benchmark.py: 3/3 passed (zero violations across
+    constrained fleets, batches nearby orders, benchmark assertions).
+  * 3-seed avg (seeds 101/202/303, 12 orders, 6 riders, traffic=1.2, 0 violations):
+    - Greedy (`greedy-fallback`): Rs 574.57 | 55.5% on-time | 4.33 riders | 1,424 ms
+    - LNS (`lns-pdptw-v1`):       Rs 348.18 | 86.1% on-time | 2.67 riders | 2,934 ms (-39.4% cost vs Greedy)
+    - OR-Tools (`pdptw-cost-v2`): Rs 346.82 | 91.7% on-time | 3.00 riders | 1,513 ms (-39.6% cost vs Greedy)
+    (Pipeline optimization benchmark only — NOT real-world ETA accuracy.)
 
 --------------------------------------------------------------------------------
-3. CONSTRAINTS & MODEL SCOPE (EXACT)
+3. VERIFICATION RESULTS (2026-12-26)
+--------------------------------------------------------------------------------
+- dispatch/tests/ (test_lns_benchmark.py + test_ortools_solver.py): 10/10 PASSED (51.41s)
+- backend/tests/test_step4_5_prep.py: 4/4 PASSED (4.93s)
+- alembic upgrade head --sql (Postgres 0001-0009): clean incl. model_versions RLS policy
+- web/ npm run build (`tsc && vite build`): 0 errors (2.27s), all chunks < 500 kB
+- Secret scan (`git grep` for old password & TomTom key prefix): 0 hits
+
+--------------------------------------------------------------------------------
+4. CONSTRAINTS & MODEL SCOPE (EXACT)
 --------------------------------------------------------------------------------
 Kept: on_shift, cold_chain, fragile (trust >= 0.75), bulky_vehicle_class
   ({tempo, tata_ace, mini_truck, van, refrigerated_van}), narrow_lane_access
@@ -147,60 +140,33 @@ Dropped by design: package dimensions, closed box, insulated-vs-active-reefer,
   battery/fuel %, separate rating/completion/cancellation columns, high-value/priority gating.
 
 --------------------------------------------------------------------------------
-4. REMAINING TO-DO (WHAT'S LEFT)
+5. REMAINING TO-DO (AWS, REAL PHONES, POST-DEPLOY & OPTIONAL SCALE)
 --------------------------------------------------------------------------------
-Immediate:
-1. Commit & push the uncommitted local cleanup + auto-pricing + 0008 migration,
-   and confirm GitHub Actions turns ALL GREEN (incl. container-scan with trivy v0.36.0
-   and postgres-rls-test with 0001-0008).
-2. Old chat-shared TomTom key revoked (done). Still to do in TomTom Developer
-   Portal: IP-restrict server TOMTOM_API_KEY and create a separate
-   domain-restricted TOMTOM_TILE_API_KEY in backend/.env.
-3. Redact/lower httpx INFO logging so `?key=...` never appears in server logs.
-4. Mobile LAN access (local dev): switch Wi-Fi R001 Public->Private + allow TCP 5174.
-
-Step 4 — Deploy (live HTTPS):
-- Deploy docker-compose.single-ec2.yml + Caddy HTTPS on 1 small server (EC2/Lightsail).
-- Strong prod SECRET_KEY, remove seeded accounts, open only ports 80/443,
-  billing alarm, nightly pg_dump to S3.
-- Test on 2-3 real phones (HTTPS is required for real mobile GPS).
-- Wire actual browser PUT fetch(upload_url, {method:"PUT", body:file}) in RiderApp
-  when real S3/LocalStack is configured (currently gets key without uploading bytes).
-- Add Privacy Policy page & explicit rider GPS consent screen.
-
-Step 5 — Re-scope ML to feed the solver:
-- Feed ETA model predictions into OR-Tools arc costs; drop synthetic "suitability"
-  as a decision input.
-- Add acceptance-probability model once real offer accept/reject rows exist.
-- Add shadow mode + model_versions table with promote/rollback.
-- Label current model `baseline-synthetic` everywhere.
-
-Step 6 — Collect real data & evaluate:
-- Run GPS simulator on real roads, then 20-50 real test deliveries across hours.
-- Build export script from dispatch_decision_logs, assignment_outcomes,
-  status_events, and location_pings.
-- Time-split eval against routing-API ETA & constant-speed baseline.
-- Replay identical orders through greedy, OR-Tools, and OR-Tools + ML; promote
-  only if it wins on held-out and shadow data.
-
-Step 7 — Polish:
-- Code-split Vite JS bundle (currently ~805 kB single chunk).
-- Add Playwright browser E2E tests.
-- Run k6 load tests against the deployed server.
-- Add daily cron calling POST /api/v1/privacy/retention/purge.
-- Document in README that FCM, SMS, and email are still simulated (`sent_simulated`).
-- Shared Redis rate limiter & WS pub/sub loop (only needed when scaling >1 API replica).
-- Add internal service auth token for dispatch/server.py if exposed outside private net.
-- Optional: shift_started_at DB column for exact shift hours (currently approximated
-  from earliest active order created_at today).
-
-Step 8 — REQUIRED (NOT OPTIONAL):
-- Build and run a Genetic Algorithm (GA) or Large Neighborhood Search (LNS)
-  comparison benchmark against OR-Tools on identical simulated/logged orders
-  (total cost, on-time %, solve time, 0 eligibility.py violations).
-
-Also note: if moving off single-EC2 later to full ECS/RDS/WAF, complete the
-Terraform skeleton modules in infra/terraform/.
+1. Commit & push current uncommitted Steps 4-8 changes; verify CI green on 0001-0009.
+2. AWS & live HTTPS deploy (Step 4):
+   - Provision: EC2 `dispatchlive-prod`, SG `dispatchlive-prod-sg`, key
+     `dispatchlive-prod-key`, Elastic IP `dispatchlive-prod-ip`, IAM role
+     `dispatchlive-ec2-s3-role`, S3 bucket `dispatchlive-pod-prod-raghav`.
+   - DNS A-record -> Elastic IP + domain in Caddyfile.
+   - Prod `.env` (strong SECRET_KEY, DISPATCH_INTERNAL_TOKEN, DB password,
+     TOMTOM_API_KEY, TOMTOM_TILE_API_KEY, S3 bucket; no seeded accounts).
+   - TomTom Portal: IP-restrict server TOMTOM_API_KEY to Elastic IP; whitelist
+     production domain on TOMTOM_TILE_API_KEY.
+   - Launch docker-compose.single-ec2.yml & verify real S3 PUT photo upload.
+   - Cron jobs: nightly `pg_dump` -> S3 + daily `POST /api/v1/privacy/retention/purge`.
+3. Real phones & real-data ML (Steps 5 & 6):
+   - Test on 2-3 real phones over HTTPS (required for mobile GPS).
+   - Run GPS simulator + 20-50 real deliveries across hours.
+   - Export via `export_training_data.py`, evaluate time-split via `evaluate_models.py`.
+   - Train acceptance-probability model once real offer accept/reject rows exist.
+   - Promote real-data ETA model only if MAE beats routing-API ETA baseline.
+4. Post-deploy testing (Step 7):
+   - Playwright browser E2E tests & k6 load test against deployed URL.
+5. Optional local / scale later:
+   - Local phone LAN dev access: Wi-Fi R001 Public->Private + allow TCP 5174.
+   - Shared Redis rate limiter & WS pub/sub (>1 API replica).
+   - Exact `shift_started_at` DB column.
+   - Complete `infra/terraform/` modules (only if moving off single-EC2).
 ================================================================================
 END
 ================================================================================

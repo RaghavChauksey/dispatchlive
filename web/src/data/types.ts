@@ -190,6 +190,7 @@ export interface DispatchLogRecord {
   weather_snapshot: Record<string, unknown> | null;
   cost_breakdown: Record<string, number> | null;
   safety_gates_fired: string[] | null;
+  shadow_prediction?: Record<string, unknown> | null;
   override_reason: string | null;
   reason: string | null;
   feature_snapshot: Record<string, number> | null;
@@ -214,6 +215,8 @@ export interface AuditLogRecord {
 export interface ModelInfo {
   loaded: boolean;
   ortools_available?: boolean;
+  data_origin?: string;
+  suitability_deprecated?: boolean;
   version: string;
   algorithm: string;
   training_strategy: string;

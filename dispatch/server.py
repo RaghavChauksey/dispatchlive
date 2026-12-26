@@ -1,9 +1,20 @@
-from fastapi import FastAPI
+import hmac
+import os
+
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from engine import get_model_info, solve_dispatch
 
-app = FastAPI(title="DispatchLive AI/ML Dispatch Engine", version="3.0.0")
+app = FastAPI(title="DispatchLive AI/ML Dispatch Engine", version="3.1.0")
+
+
+def _verify_internal_token(x_dispatch_token: str | None) -> None:
+    expected = os.getenv("DISPATCH_INTERNAL_TOKEN", "").strip()
+    if not expected:
+        return
+    if not x_dispatch_token or not hmac.compare_digest(x_dispatch_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Dispatch-Token")
 
 
 class DispatchOrder(BaseModel):
@@ -60,12 +71,14 @@ def healthz() -> dict:
 
 
 @app.get("/model-info")
-def model_info() -> dict:
+def model_info(x_dispatch_token: str | None = Header(default=None)) -> dict:
+    _verify_internal_token(x_dispatch_token)
     return get_model_info()
 
 
 @app.post("/suggest")
-def suggest(payload: SuggestRequest) -> dict:
+def suggest(payload: SuggestRequest, x_dispatch_token: str | None = Header(default=None)) -> dict:
+    _verify_internal_token(x_dispatch_token)
     return solve_dispatch(
         orders=[o.model_dump() for o in payload.orders],
         riders=[r.model_dump() for r in payload.riders],

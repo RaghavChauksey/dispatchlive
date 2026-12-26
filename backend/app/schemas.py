@@ -255,9 +255,18 @@ class DispatchApproveItem(BaseModel):
     weather_snapshot: dict[str, Any] | None = None
     cost_breakdown: dict[str, Any] | None = None
     safety_gates_fired: list[str] | None = None
+    shadow_prediction: dict[str, Any] | None = None
     feature_snapshot: dict[str, Any] | None = None
     rejected_riders: list[dict[str, Any]] | None = None
 
 
 class DispatchApproveRequest(BaseModel):
     assignments: list[DispatchApproveItem] = Field(min_length=1)
+
+
+class ModelVersionCreate(BaseModel):
+    version: str = Field(min_length=2, max_length=80)
+    data_origin: str = Field(default="baseline-synthetic", pattern="^(baseline-synthetic|real-outcomes)$")
+    status: str = Field(default="shadow", pattern="^(shadow|active|archived|rolled_back)$")
+    metrics: dict[str, Any] | None = None
+    notes: str | None = Field(default=None, max_length=1000)

@@ -6,6 +6,18 @@ const wsTarget = apiTarget.replace(/^http/, "ws");
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/leaflet")) return "leaflet";
+          if (id.includes("node_modules/recharts")) return "recharts";
+          if (id.includes("node_modules/react")) return "react-vendor";
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     host: true, // Accessible from mobile phones on the same Wi-Fi LAN
     port: Number(process.env.VITE_PORT || 5173),

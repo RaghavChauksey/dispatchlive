@@ -17,7 +17,10 @@ export const options = {
 };
 
 const BASE_URL = __ENV.BASE_URL || "http://localhost:8000";
-const PASSWORD = __ENV.RIDER_PASSWORD || "Dispatch@123!";
+const PASSWORD = __ENV.RIDER_PASSWORD;
+if (!PASSWORD) {
+  throw new Error("Pass -e RIDER_PASSWORD=<password> when running k6.");
+}
 
 export function setup() {
   const tokens = [];

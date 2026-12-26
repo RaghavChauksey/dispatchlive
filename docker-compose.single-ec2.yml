@@ -20,6 +20,8 @@ services:
   dispatch:
     build: ./dispatch
     restart: unless-stopped
+    environment:
+      DISPATCH_INTERNAL_TOKEN: ${DISPATCH_INTERNAL_TOKEN:-}
 
   api:
     build: ./backend
@@ -30,6 +32,7 @@ services:
       DATABASE_SYNC_URL: postgresql://${POSTGRES_USER:-dispatch}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-dispatchlive}
       REDIS_URL: redis://redis:6379/0
       DISPATCH_ENGINE_URL: http://dispatch:8001
+      DISPATCH_INTERNAL_TOKEN: ${DISPATCH_INTERNAL_TOKEN:-}
     depends_on:
       - postgres
       - redis

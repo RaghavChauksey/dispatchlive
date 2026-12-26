@@ -1,76 +1,106 @@
 DispatchLive — Remaining To-Do List (NEED2DO)
 =============================================
-Last updated: 2026-12-24
+Last updated: 2026-12-26
 
 ----------------------------------------------------------------
-DONE & PUSHED (commit 4775ea3)
+DONE & PUSHED (commit 6bcab14 — CI 5/5 GREEN)
 ----------------------------------------------------------------
-[x] Step 0: Python 3.12 .venv312 + OR-Tools 9.15.6755 + CI green (4/4 test/build jobs)
+[x] Step 0: Python 3.12 .venv312 + OR-Tools 9.15.6755 + CI green
 [x] Step 1: OR-Tools primary & authoritative, hardened dims, 7/7 tests (incl. 2,000-scenario fuzz)
 [x] Step 2: Cached TomTom/OSRM road-time matrix + per-vehicle traffic & rain scaling
-[x] Step 3 (backend): Auto-dispatch 25s loop, instant trigger, single-leader lock,
-    Pause Auto (<2s), rider offers (accept/reject/timeout + re-solve), safety gates,
-    admin/super_admin manual override with required reason (migration 0007)
-[x] Live Map: per-rider 12-color markers/paths, legend, auto fitBounds, TomTom live
-    routing + Matrix v2 (departAt="now") + traffic flow tiles verified HTTP 200
-
-DONE LOCALLY (UNCOMMITTED — READY TO PUSH)
-----------------------------------------------------------------
-[x] Step 3 UI: Pause Auto, Run Tick, Suggest Queue, Rider offer countdown modal,
-    Admin Override mode + reason, busyAction spinners, unassigned modal display,
-    labeled Create Order modal fields
-[x] CI fix: aquasecurity/trivy-action@v0.36.0 + gate deploy-dev/prod on ENABLE_AWS_DEPLOY
-[x] Separate TOMTOM_TILE_API_KEY config for browser raster tiles
-[x] storage.py AWS S3 presigning fix (no longer requires s3_endpoint_url)
+[x] Step 3 (backend + UI): Auto-dispatch 25s loop, instant trigger, single-leader lock,
+    Pause Auto (<2s), rider offers + countdown modal, Suggest Queue, Admin Override
+[x] Live Map: 12-color per-rider markers/paths, TomTom live routing + Matrix v2 +
+    traffic flow tiles + incidents v5 + refresh-route endpoint
+[x] Separate domain-restricted TOMTOM_TILE_API_KEY configured in backend/.env
+[x] httpx/httpcore log level set to WARNING (prevents ?key=... in server logs)
+[x] storage.py AWS S3 presigning fix
 [x] Real ongoing rider load & shift hours in compute_active_rider_loads (incl. ASSIGNED)
-[x] TomTom Traffic Incidents v5 endpoint + map markers + order refresh-route endpoint
-[x] scikit-learn pinned to 1.10.0 & 1M-row model retrained (0 warnings)
+[x] scikit-learn pinned to 1.10.0 & 1M-row baseline retrained (0 warnings)
 [x] dispatch_client.py 30s circuit breaker (model-info 2,610 ms -> 8 ms)
-[x] Auto-pricing: POST /api/v1/orders/quote + server-side price saved on order create
-    (migration 0008_order_estimated_price) + live UI quotes & Price column
-[x] vite.config.ts VITE_API_TARGET / VITE_PORT support
+[x] Auto-pricing: POST /api/v1/orders/quote + server-side price saved (0008)
+[x] backend/Dockerfile multi-stage + Trivy v0.36.0 (CI run 51733432994: 5/5 GREEN)
 
 ----------------------------------------------------------------
-REMAINING TO-DO
+DONE LOCALLY — NON-AWS PREP COMPLETE (UNCOMMITTED)
 ----------------------------------------------------------------
-IMMEDIATE / REMINDER:
-[!] PROTECT API & KEYS (KEEP AT TOP — DO NOT SKIP):
-    [ ] TomTom Developer Portal: IP-restrict server TOMTOM_API_KEY (once deployed)
-    [ ] TomTom Developer Portal: create separate domain-restricted TOMTOM_TILE_API_KEY
-        for browser map tiles and add it to backend/.env
-    [ ] Keep httpx/httpcore log level at WARNING (done in main.py — push pending)
-    [ ] Add internal auth token header between backend and dispatch/server.py before prod
-[ ] Mobile LAN dev testing: switch Wi-Fi R001 Public -> Private + allow TCP 5174
+[x] Step 4 code prep:
+    - DISPATCH_INTERNAL_TOKEN (X-Dispatch-Token via hmac.compare_digest) wired in
+      dispatch/server.py, backend/app/config.py, dispatch_client.py, .env.example,
+      docker-compose.single-ec2.yml (401/200 tested)
+    - Hardcoded demo password removed from README.md, seed.py, gps_simulator.py,
+      loadtest/k6_location_pings.js (secret scan clean: 0 hits)
+    - Real browser PUT fetch(upload_url, {method:"PUT", body:file}) wired in RiderApp.tsx
+    - PrivacyModal.tsx + AuthPage & RiderApp links + explicit Rider GPS consent modal
+      required before toggling shift ONLINE
+[x] Step 5 ML re-scope + registry (migration 0009_model_versions_shadow):
+    - Current model labelled `baseline-synthetic` across model_meta.json, train_model.py,
+      engine.py, AdminApp.tsx, and auto-seeded model_versions row
+    - Synthetic suitability deprecated as decision input (greedy ranks by cost/ETA)
+    - ML ETA runs in shadow mode by default (use_ml_eta_in_solver=False); logs
+      shadow_prediction JSON on dispatch_decision_logs
+    - ModelVersion registry endpoints: GET/POST /api/v1/dispatch/models,
+      POST /models/{id}/promote, POST /models/{id}/rollback (with audit logs)
+[x] Step 6 offline tooling:
+    - backend/scripts/export_training_data.py (JSONL + CSV + manifest.json)
+    - dispatch/evaluate_models.py (chronological time-split ETA eval vs routing API
+      & constant-speed 28 km/h baselines + greedy vs OR-Tools vs OR-Tools+ML replay)
+[x] Step 7 non-AWS polish:
+    - Vite bundle code-split via React.lazy + manualChunks:
+      index.js 23.19 kB (down from ~805 kB!), AdminApp 42.06 kB, CustomerApp 21.74 kB,
+      RiderApp 20.16 kB, MapView 13.84 kB, react-vendor 142.04 kB, leaflet 148.28 kB,
+      recharts 398.21 kB (every chunk < 500 kB)
+    - README.md updated with SEED_DEMO_PASSWORD & explicit Simulated Channels Note
+      (FCM/SMS/email are sent_simulated)
+[x] Step 8 — REQUIRED (NOT OPTIONAL) LNS vs OR-Tools benchmark:
+    - dispatch/metaheuristic_benchmark.py (LNS sharing dispatch/eligibility.py)
+    - dispatch/tests/test_lns_benchmark.py (3/3 passed; 10/10 total dispatch tests passed)
+    - 3-seed avg (12 orders, 6 riders, 0 violations for all):
+      * Greedy:   Rs 574.57 |  55.5% on-time | 4.33 riders | 1,424 ms
+      * LNS:      Rs 348.18 |  86.1% on-time | 2.67 riders | 2,934 ms (-39.4% cost)
+      * OR-Tools: Rs 346.82 |  91.7% on-time | 3.00 riders | 1,513 ms (-39.6% cost)
 
-STEP 4 — DEPLOY (LIVE HTTPS):
-[ ] Deploy docker-compose.single-ec2.yml + Caddy HTTPS on 1 small server
-[ ] Strong prod SECRET_KEY, remove seeded accounts, ports 80/443 only,
-    billing alarm, nightly pg_dump to S3
-[ ] Test on 2-3 real phones (HTTPS required for real mobile GPS)
-[ ] Wire real browser fetch(upload_url, {method:"PUT", body:photoFile}) in RiderApp
-[ ] Add Privacy Policy page & explicit rider GPS consent screen
+----------------------------------------------------------------
+REMAINING TO-DO (ONLY AWS, REAL PHONES, POST-DEPLOY & OPTIONAL SCALE)
+----------------------------------------------------------------
+1. PUSH CURRENT LOCAL CHANGES & CONFIRM CI:
+   [ ] Commit & push uncommitted Steps 4-8 prep; confirm GitHub Actions passes
+       (incl. postgres-rls-test 0001-0009, solver-ortools-test, web-build-and-audit,
+       container-scan)
 
-STEP 5 — RE-SCOPE ML TO FEED THE SOLVER:
-[ ] Feed ETA predictions into OR-Tools arc costs; drop synthetic suitability as decision input
-[ ] Add acceptance-probability model once real accept/reject rows exist
-[ ] Add shadow mode + model_versions table with promote/rollback
-[ ] Label current model `baseline-synthetic` everywhere
+2. AWS & LIVE HTTPS DEPLOY (STEP 4):
+   [ ] Provision AWS resources (already named): EC2 `dispatchlive-prod`,
+       SG `dispatchlive-prod-sg` (ports 22/80/443; lock 22 to your IP),
+       key `dispatchlive-prod-key`, Elastic IP `dispatchlive-prod-ip`,
+       IAM role `dispatchlive-ec2-s3-role`, S3 bucket `dispatchlive-pod-prod-raghav`
+   [ ] Point DNS A-record to Elastic IP & set domain in Caddyfile
+   [ ] Create prod `.env` on EC2 (strong SECRET_KEY, strong DISPATCH_INTERNAL_TOKEN,
+       DB password, TOMTOM_API_KEY, TOMTOM_TILE_API_KEY, S3 bucket; no seeded accounts)
+   [ ] TomTom Developer Portal (PROTECT API KEYS):
+       - IP-restrict server TOMTOM_API_KEY to Elastic IP
+       - Add production domain to TOMTOM_TILE_API_KEY whitelist
+   [ ] Deploy `docker-compose.single-ec2.yml` (API + dispatch + web + Postgres +
+       Redis + Caddy HTTPS) & verify real S3 photo upload PUT works end-to-end
+   [ ] Schedule nightly cron on EC2 for `pg_dump` -> S3 backup
+   [ ] Schedule daily cron on EC2 calling `POST /api/v1/privacy/retention/purge`
+   [ ] (Optional) Switch GitHub Actions `ENABLE_AWS_DEPLOY=true` once ready
 
-STEP 6 — COLLECT REAL DATA & EVALUATE:
-[ ] Run GPS simulator on real roads, then 20-50 real test deliveries across hours
-[ ] Export script from dispatch_decision_logs, assignment_outcomes, status_events, location_pings
-[ ] Time-split eval vs routing-API ETA & constant-speed baseline
-[ ] Replay greedy vs OR-Tools vs OR-Tools + ML; promote only if it beats baseline
+3. REAL PHONES & REAL DATA COLLECTION (STEPS 5 & 6):
+   [ ] Test customer/rider/admin flows on 2-3 real phones over HTTPS (required for GPS)
+   [ ] Run GPS simulator on real roads, then 20-50 real test deliveries across hours
+   [ ] Run `backend/scripts/export_training_data.py` on real prod/test data
+   [ ] Run `dispatch/evaluate_models.py --decisions ... --outcomes ...`
+   [ ] Train acceptance-probability model once real offer accept/reject rows exist
+   [ ] Promote a real-data ETA model via `/api/v1/dispatch/models/{id}/promote` ONLY
+       if its time-split MAE beats the routing-API ETA baseline
 
-STEP 7 — POLISH:
-[ ] Code-split Vite JS bundle (~805 kB single chunk)
-[ ] Playwright browser E2E tests
-[ ] k6 load test against deployed cloud server
-[ ] Daily cron calling POST /api/v1/privacy/retention/purge
-[ ] Document in README that FCM, SMS, and email are still simulated
-[ ] (Scale/optional) Redis rate limiter, WS pub/sub loop, internal dispatch service auth token,
-    exact shift_started_at column, full AWS Terraform (only if leaving single-EC2)
+4. POST-DEPLOY TESTING (STEP 7):
+   [ ] Playwright browser E2E tests against live/staging URL
+   [ ] k6 load test (`loadtest/k6_location_pings.js -e RIDER_PASSWORD=...`) against
+       deployed cloud server
 
-STEP 8 — REQUIRED (NOT OPTIONAL):
-[ ] Build & run GA or LNS comparison benchmark vs OR-Tools on identical orders
-    (cost, on-time %, solve time, 0 eligibility.py violations)
+5. OPTIONAL LOCAL / SCALE LATER:
+   [ ] Local phone LAN dev testing: switch Wi-Fi R001 Public -> Private + TCP 5174
+   [ ] Shared Redis rate limiter & WS pub/sub (only needed when scaling > 1 API replica)
+   [ ] Exact `shift_started_at` DB column (currently derived from earliest order today)
+   [ ] Complete Terraform modules in `infra/terraform/` (only if leaving single-EC2)

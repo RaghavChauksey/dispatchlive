@@ -56,9 +56,11 @@ def get_model_info() -> dict[str, Any]:
         "algorithm": "Deterministic weighted constraint heuristic",
     }
     base["loaded"] = artifact is not None
+    base["data_origin"] = base.get("data_origin", "baseline-synthetic")
+    base["suitability_deprecated"] = True
     base["ortools_available"] = HAS_ORTOOLS
     base["primary_solver"] = ORTOOLS_SOLVER_NAME if HAS_ORTOOLS else f"greedy-fallback-{base['version']}"
-    base["warning"] = "Synthetic training metrics validate the pipeline only — NOT real-world accuracy."
+    base["warning"] = "baseline-synthetic: Synthetic training metrics validate the pipeline only — NOT real-world accuracy."
     return base
 
 
@@ -205,8 +207,16 @@ def solve_dispatch(
     weather_factor: float = 1.0,
     force_greedy: bool = False,
     road_matrix: dict[str, Any] | None = None,
+    use_ml_eta_in_solver: bool = False,
 ) -> dict[str, Any]:
-    """Solve order dispatch with OR-Tools as primary path and greedy only as labelled fallback."""
+    """Solve order dispatch with OR-Tools as primary path and greedy only as labelled fallback.
+
+    ML ETA predictions run in shadow mode by default (`use_ml_eta_in_solver=False`) so
+    baseline-synthetic models never silently control production decisions. When
+    `use_ml_eta_in_solver=True`, ML-predicted ETAs replace duration entries in a copy of
+    the solver road matrix (used for Step 5/6 replay & promoted real-data models).
+    Synthetic suitability score is deprecated and is NOT used to pick riders.
+    """
     artifact, _meta = _load_model()
     model_version = artifact["version"] if artifact else "heuristic-fallback-v1"
     traffic_factor = max(0.5, float(traffic_factor))
@@ -252,6 +262,62 @@ def solve_dispatch(
             "unassigned": [],
         }
 
+    solver_matrix = road_matrix if use_matrix else None
+    if use_ml_eta_in_solver and artifact is not None and orders and riders:
+        # Build a matrix copy where ML-predicted ETAs feed OR-Tools arc costs
+        n_r = len(riders)
+        n_o = len(orders)
+        n_total = n_r + 2 * n_o
+        base_d = [
+            [float(road_matrix["distances_km"][i][j]) if (use_matrix and road_matrix) else 0.0 for j in range(n_total)]
+            for i in range(n_total)
+        ]
+        base_t = [
+            [float(road_matrix["durations_min"][i][j]) if (use_matrix and road_matrix) else 0.0 for j in range(n_total)]
+            for i in range(n_total)
+        ]
+        for ri, r in enumerate(riders):
+            for oi, o in enumerate(orders):
+                p_idx = n_r + oi
+                d_idx = n_r + n_o + oi
+                d_p = base_d[ri][p_idx] if use_matrix else haversine_km(float(r["lat"]), float(r["lng"]), float(o["pickup_lat"]), float(o["pickup_lng"]))
+                d_d = base_d[p_idx][d_idx] if use_matrix else haversine_km(float(o["pickup_lat"]), float(o["pickup_lng"]), float(o["drop_lat"]), float(o["drop_lng"]))
+                if not use_matrix:
+                    base_d[ri][p_idx] = base_d[p_idx][ri] = d_p
+                    base_d[p_idx][d_idx] = base_d[d_idx][p_idx] = d_d
+                    base_t[ri][p_idx] = base_t[p_idx][ri] = (d_p / 28.0) * 60.0
+                    base_t[p_idx][d_idx] = base_t[d_idx][p_idx] = (d_d / 28.0) * 60.0
+                f_map = {
+                    "dist_to_pickup_km": d_p,
+                    "pickup_to_drop_km": d_d,
+                    "traffic_factor": traffic_factor,
+                    "weather_factor": weather_factor,
+                    "urgency_level": float(URGENCY_LEVEL.get(str(o.get("urgency", "normal")).lower(), 1)),
+                    "is_fragile": 1.0 if o.get("fragile") else 0.0,
+                    "needs_cold_chain": 1.0 if o.get("temp_control") else 0.0,
+                    "is_bulky": 1.0 if o.get("is_bulky") else 0.0,
+                    "narrow_lane": 1.0 if o.get("narrow_lane") else 0.0,
+                    "rider_trust_score": float(r.get("trust_score", 0.85)),
+                    "rider_active_load": float(r.get("active_orders", 0)),
+                    "cod_utilization": min(1.0, (float(r.get("current_cod", 0.0)) + float(o.get("cod_amount", 0.0))) / max(1.0, float(r.get("cod_cap", 10000.0)))),
+                    "shift_remaining_pct": max(0.05, (max(0.5, float(r.get("shift_hours_limit", 8.0))) - float(r.get("hours_used", 0.0))) / max(0.5, float(r.get("shift_hours_limit", 8.0)))),
+                    "vehicle_type_match": _vehicle_match_score(r, o),
+                    "estimated_cost_inr": float(compute_trip_cost_breakdown(r.get("vehicle_type", "ev_scooter"), d_p + d_d, ((d_p + d_d) / 28.0) * 60.0, urgency=str(o.get("urgency", "normal")), cost_override=r)["total_inr"]),
+                }
+                _s, ml_eta = _predict_pair(f_map, artifact)
+                total_d = max(0.05, d_p + d_d)
+                base_t[ri][p_idx] = round(ml_eta * (d_p / total_d), 2)
+                base_t[p_idx][d_idx] = round(ml_eta * (d_d / total_d), 2)
+        solver_matrix = {
+            "source": f"{matrix_source}+ml-eta",
+            "includes_live_traffic": matrix_live_traffic,
+            "avg_traffic_ratio": traffic_factor,
+            "distances_km": base_d,
+            "durations_min": base_t,
+            "cache_hit": matrix_cache_hit,
+        }
+        use_matrix = True
+
     ortools_result: dict[str, Any] | None = None
     fallback_reason: str | None = None
     if force_greedy:
@@ -265,7 +331,7 @@ def solve_dispatch(
                 riders,
                 traffic_factor,
                 weather_factor,
-                road_matrix=road_matrix if use_matrix else None,
+                road_matrix=solver_matrix,
             )
             if ortools_result is None:
                 fallback_reason = "ortools_returned_no_solution"
@@ -363,7 +429,8 @@ def solve_dispatch(
             elif cand is not None:
                 candidates.append(cand)
 
-        candidates.sort(key=lambda c: (-c["predicted_score"], c["cost_breakdown"]["total_inr"]))
+        # Greedy fallback ranks by lowest operating cost + ETA (synthetic suitability deprecated!)
+        candidates.sort(key=lambda c: (c["cost_breakdown"]["total_inr"], c["eta_minutes"]))
 
         chosen = None
         batched_orders = 1
@@ -425,6 +492,17 @@ def solve_dispatch(
             if order.get("fragile"):
                 reason_parts.append("fragile-qualified")
 
+            base_eta_shadow = int(round((chosen["distance_km"] / avg_speed_kmh) * 60.0 + 5.0))
+            shadow_pred = {
+                "model_version": model_version,
+                "data_origin": "baseline-synthetic",
+                "shadow_mode": not use_ml_eta_in_solver,
+                "ml_eta_min": chosen["eta_minutes"],
+                "baseline_eta_min": base_eta_shadow,
+                "ml_eta_delta_min": round(chosen["eta_minutes"] - base_eta_shadow, 1),
+                "synthetic_suitability_deprecated": chosen["predicted_score"],
+            }
+
             suggestions.append(
                 {
                     "order_id": order["id"],
@@ -441,6 +519,8 @@ def solve_dispatch(
                     "solver_used": solver_used,
                     "fallback_reason": fallback_reason,
                     "model_version": model_version,
+                    "data_origin": "baseline-synthetic",
+                    "shadow_prediction": shadow_pred,
                     "route_id": f"{matrix_source}-{order['id'][:6]}",
                     "route_summary": {
                         "distance_km": round(eff_km, 2),

@@ -5,6 +5,7 @@ import { countPendingPings, enqueuePing, getPendingPings, removePings } from "..
 import { AppNotification, OrderRecord, OrderStatus, RiderRecord } from "../data/types";
 import { EmptyState, LocationSharingPill, OfflineBanner, StatusChip, SwipeToConfirmButton } from "../ui/components";
 import { MapView, RouteOption } from "../ui/MapView";
+import { PrivacyModal } from "../ui/PrivacyModal";
 
 interface Props {
   riderProfile: RiderRecord | null;
@@ -51,6 +52,23 @@ export function RiderApp({
   const [depositAmt, setDepositAmt] = useState("");
   const [depositNote, setDepositNote] = useState("Cash handed over at hub");
   const onShift = Boolean(riderProfile?.on_shift);
+  const consentKey = `dispatchlive_gps_consent_${riderProfile?.id || "anon"}`;
+  const [gpsConsentOpen, setGpsConsentOpen] = useState(false);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [hasGpsConsent, setHasGpsConsent] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(consentKey) === "true";
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      setHasGpsConsent(localStorage.getItem(consentKey) === "true");
+    } catch {
+      setHasGpsConsent(false);
+    }
+  }, [consentKey]);
   const [incomingOffer, setIncomingOffer] = useState<{
     id: string;
     order_id: string;
@@ -202,17 +220,36 @@ export function RiderApp({
     };
   }, [onShift]);
 
-  async function toggleShift() {
+  async function applyShiftToggle(targetOnline: boolean) {
     try {
       await apiFetch("/api/v1/riders/shift", {
         method: "POST",
-        body: JSON.stringify({ on_shift: !onShift }),
+        body: JSON.stringify({ on_shift: targetOnline }),
       });
       onRefresh();
-      onNotify(!onShift ? "You are ONLINE — location sharing enabled." : "You are OFFLINE — tracking stopped.");
+      onNotify(targetOnline ? "You are ONLINE — location sharing enabled." : "You are OFFLINE — tracking stopped.");
     } catch (e: any) {
       onNotify(e.message || "Shift toggle failed");
     }
+  }
+
+  async function toggleShift() {
+    if (!onShift && !hasGpsConsent) {
+      setGpsConsentOpen(true);
+      return;
+    }
+    await applyShiftToggle(!onShift);
+  }
+
+  async function acceptGpsConsentAndGoOnline() {
+    try {
+      localStorage.setItem(consentKey, "true");
+    } catch {
+      // ignore storage quota errors
+    }
+    setHasGpsConsent(true);
+    setGpsConsentOpen(false);
+    await applyShiftToggle(true);
   }
 
   async function advanceOrder(order: OrderRecord, next: OrderStatus, reason?: string) {
@@ -226,6 +263,17 @@ export function RiderApp({
             method: "POST",
             body: JSON.stringify({ filename: photoFile.name, content_type: photoFile.type || "image/jpeg" }),
           });
+          // Perform real S3 PUT upload when backend returns a real presigned URL (skip only in local mock mode)
+          if (up.upload_url && !up.upload_url.includes("mock=true")) {
+            const putResp = await fetch(up.upload_url, {
+              method: "PUT",
+              headers: { "Content-Type": photoFile.type || "image/jpeg" },
+              body: photoFile,
+            });
+            if (!putResp.ok) {
+              throw new Error(`Photo upload failed (HTTP ${putResp.status})`);
+            }
+          }
           photoKey = up.s3_key;
         }
         if (hasSig && sigCanvasRef.current) {
@@ -492,6 +540,7 @@ export function RiderApp({
                 Trust score: {riderProfile?.trust_score.toFixed(2) ?? "-"} • Shift limit: {riderProfile?.shift_hours_limit ?? 8}h
               </div>
             </div>
+            <button style={{ width: "100%" }} onClick={() => setPrivacyOpen(true)}>Privacy Policy &amp; GPS Notice</button>
             <button className="btn-danger" onClick={() => setSosOpen(true)}><ShieldAlert size={16} /> Emergency SOS</button>
             <button style={{ width: "100%" }} onClick={onLogout}><LogOut size={16} /> Sign out</button>
           </div>
@@ -568,6 +617,26 @@ export function RiderApp({
           )}
         </div>
       )}
+
+      {gpsConsentOpen && (
+        <div className="modal-backdrop">
+          <div className="card" style={{ width: "min(380px, 94vw)", display: "flex", flexDirection: "column", gap: 10 }}>
+            <h3 style={{ margin: 0 }}>Allow Location Sharing?</h3>
+            <div style={{ fontSize: 13, lineHeight: 1.5, color: "var(--muted)" }}>
+              Going <strong>ONLINE</strong> shares your live GPS coordinates with your dispatcher (and with a customer only while you are actively delivering their order). Tracking stops immediately when you go <strong>OFFLINE</strong>.
+            </div>
+            <button className="btn-ghost" style={{ justifyContent: "flex-start", padding: 0, minHeight: 28, fontSize: 12, color: "var(--primary)" }} onClick={() => setPrivacyOpen(true)}>
+              Read Privacy Policy &amp; GPS Notice
+            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button style={{ flex: 1 }} onClick={() => setGpsConsentOpen(false)}>Not Now</button>
+              <button className="btn-teal" style={{ flex: 1 }} onClick={acceptGpsConsentAndGoOnline}>I Agree &amp; Go Online</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <PrivacyModal open={privacyOpen} onClose={() => setPrivacyOpen(false)} />
 
       <nav className="mobile-nav" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
         <button className={tab === "home" ? "active" : ""} onClick={() => setTab("home")}><Home size={18} />Home</button>
