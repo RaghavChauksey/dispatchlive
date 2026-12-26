@@ -40,14 +40,18 @@ uvicorn app.main:app --reload --port 8000
 
 ## Demo Accounts (Seeded by `scripts/seed.py`)
 
-| Role | Email | Password |
-|---|---|---|
-| super_admin | `superadmin@dispatchlive.local` | `Dispatch@123!` |
-| admin | `admin@dispatchlive.local` | `Dispatch@123!` |
-| dispatcher | `dispatcher@dispatchlive.local` | `Dispatch@123!` |
-| rider (x10) | `rider1@dispatchlive.local` .. `rider10@dispatchlive.local` | `Dispatch@123!` |
-| customer | `customer1@dispatchlive.local` | `Dispatch@123!` |
-| auditor | `auditor@dispatchlive.local` | `Dispatch@123!` |
+Demo accounts are **for local development only** — never run `scripts/seed.py` in production. Set `SEED_DEMO_PASSWORD` before seeding, and keep local passwords in gitignored `DEMO_CREDENTIALS.txt`.
+
+```bash
+export SEED_DEMO_PASSWORD="<your-local-dev-password>"
+python -m scripts.seed
+```
+
+Roles seeded: `super_admin`, `admin`, `dispatcher`, `rider1`..`rider10`, `customer1`..`customer5`, `auditor` (`<role>@dispatchlive.local`).
+
+## Simulated Channels Note
+
+Push notifications (**FCM**), **SMS** (SNS), and **email** (SES) are currently **simulated** — they persist to the `notifications` table with `status="sent_simulated"` and are delivered live inside the app UI/WebSocket only. No external SMS/email/FCM messages are sent yet.
 
 ## Run Tests
 

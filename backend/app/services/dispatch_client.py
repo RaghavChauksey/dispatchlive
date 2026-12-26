@@ -42,10 +42,11 @@ def _local_fallback(
 async def fetch_model_info() -> dict[str, Any]:
     global _REMOTE_DOWN_UNTIL
     settings = get_settings()
+    headers = {"X-Dispatch-Token": settings.dispatch_internal_token} if settings.dispatch_internal_token else {}
     if time.monotonic() >= _REMOTE_DOWN_UNTIL:
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=0.35)) as client:
-                resp = await client.get(f"{settings.dispatch_engine_url}/model-info")
+                resp = await client.get(f"{settings.dispatch_engine_url}/model-info", headers=headers)
                 if resp.status_code == 200:
                     return resp.json()
         except Exception:
@@ -72,10 +73,11 @@ async def request_dispatch_suggestions(
         "weather_factor": weather_factor,
         "road_matrix": road_matrix,
     }
+    headers = {"X-Dispatch-Token": settings.dispatch_internal_token} if settings.dispatch_internal_token else {}
     if time.monotonic() >= _REMOTE_DOWN_UNTIL:
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=0.35)) as client:
-                resp = await client.post(f"{settings.dispatch_engine_url}/suggest", json=payload)
+                resp = await client.post(f"{settings.dispatch_engine_url}/suggest", json=payload, headers=headers)
                 if resp.status_code == 200:
                     return resp.json()
         except Exception:

@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     s3_endpoint_url: str = ""
 
     dispatch_engine_url: str = "http://localhost:8001"
+    dispatch_internal_token: str = ""
     cors_origins: str = "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173"
     pii_encryption_key: str = ""
 

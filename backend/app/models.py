@@ -330,6 +330,7 @@ class DispatchDecisionLog(Base):
     weather_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     cost_breakdown: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     safety_gates_fired: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    shadow_prediction: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     override_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     feature_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
@@ -358,6 +359,22 @@ class DispatchOffer(Base):
     cost_breakdown: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ModelVersion(Base):
+    """Registry of ML model artifacts with shadow mode, promote, and rollback tracking."""
+    __tablename__ = "model_versions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organisations.id"), nullable=False, index=True)
+    version: Mapped[str] = mapped_column(String(80), nullable=False)
+    data_origin: Mapped[str] = mapped_column(String(40), default="baseline-synthetic", nullable=False)  # baseline-synthetic | real-outcomes
+    status: Mapped[str] = mapped_column(String(24), default="shadow", nullable=False)  # shadow | active | archived | rolled_back
+    metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    promoted_by: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 

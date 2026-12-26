@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { apiFetch, clearTokens, getAccessToken, setTokens } from "./api/client";
 import { useLiveSocket } from "./api/useLiveSocket";
 import {
@@ -16,10 +16,12 @@ import {
   RiderLocationRecord,
   RiderRecord,
 } from "./data/types";
-import { AdminApp } from "./features/AdminApp";
 import { AuthPage } from "./features/AuthPage";
-import { CustomerApp } from "./features/CustomerApp";
-import { RiderApp } from "./features/RiderApp";
+import { PrivacyModal } from "./ui/PrivacyModal";
+
+const AdminApp = lazy(() => import("./features/AdminApp").then((m) => ({ default: m.AdminApp })));
+const CustomerApp = lazy(() => import("./features/CustomerApp").then((m) => ({ default: m.CustomerApp })));
+const RiderApp = lazy(() => import("./features/RiderApp").then((m) => ({ default: m.RiderApp })));
 
 function mapRoleToUi(role: string): AppRole {
   if (role === "rider") return "rider";
@@ -33,6 +35,7 @@ export default function App() {
   const [checkingSession, setCheckingSession] = useState<boolean>(() => Boolean(getAccessToken()));
   const [loadingData, setLoadingData] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
 
   // Live backend state (NO mock data)
   const [orders, setOrders] = useState<OrderRecord[]>([]);
@@ -180,13 +183,26 @@ export default function App() {
   }
 
   if (!session) {
-    return <AuthPage dark={dark} onToggleTheme={() => setDark((d) => !d)} onAuthenticated={handleAuthenticated} />;
+    return (
+      <>
+        <AuthPage dark={dark} onToggleTheme={() => setDark((d) => !d)} onAuthenticated={handleAuthenticated} />
+        <button
+          className="btn-ghost"
+          onClick={() => setPrivacyOpen(true)}
+          style={{ position: "fixed", bottom: 10, right: 12, fontSize: 11, minHeight: 28, padding: "4px 8px", color: "var(--muted)", zIndex: 50 }}
+        >
+          Privacy &amp; GPS Policy
+        </button>
+        <PrivacyModal open={privacyOpen} onClose={() => setPrivacyOpen(false)} />
+      </>
+    );
   }
 
   const uiRole = mapRoleToUi(session.role);
 
   return (
     <>
+      <Suspense fallback={<div style={{ padding: 24, textAlign: "center", color: "var(--muted)" }}>Loading workspace…</div>}>
       {uiRole === "customer" && (
         <CustomerApp
           userName={session.full_name}
@@ -238,6 +254,7 @@ export default function App() {
           onLogout={handleLogout}
         />
       )}
+      </Suspense>
 
       {toast && (
         <div

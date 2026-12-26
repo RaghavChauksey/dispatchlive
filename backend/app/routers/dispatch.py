@@ -6,9 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthUser, get_current_user
 from app.db import get_db
-from app.models import Assignment, AssignmentOutcome, DispatchDecisionLog, DispatchOffer, Order, Organisation, Rider, StatusEvent, User, Vehicle
+from app.models import Assignment, AssignmentOutcome, DispatchDecisionLog, DispatchOffer, ModelVersion, Order, Organisation, Rider, StatusEvent, User, Vehicle
 from app.rbac import assert_same_org, require_permission
-from app.schemas import DispatchApproveRequest, DispatchOfferRejectRequest, DispatchPauseRequest, DispatchSuggestRequest
+from app.schemas import DispatchApproveRequest, DispatchOfferRejectRequest, DispatchPauseRequest, DispatchSuggestRequest, ModelVersionCreate
 from app.services.audit import write_audit_log
 from app.services.auto_dispatch import (
     compute_active_rider_loads,
@@ -164,6 +164,7 @@ async def _apply_ai_assignments(
                 weather_snapshot=s.get("weather_snapshot"),
                 cost_breakdown=s.get("cost_breakdown"),
                 safety_gates_fired=s.get("safety_gates_fired"),
+                shadow_prediction=s.get("shadow_prediction"),
                 reason=s.get("reason"),
                 feature_snapshot=s.get("features"),
                 rejected_riders=s.get("rejected_riders"),
@@ -249,6 +250,7 @@ async def list_dispatch_logs(
             "weather_snapshot": r.weather_snapshot,
             "cost_breakdown": r.cost_breakdown,
             "safety_gates_fired": r.safety_gates_fired,
+            "shadow_prediction": r.shadow_prediction,
             "override_reason": r.override_reason,
             "reason": r.reason,
             "feature_snapshot": r.feature_snapshot,
@@ -460,6 +462,7 @@ async def approve_suggestions(
                 weather_snapshot=item.weather_snapshot,
                 cost_breakdown=item.cost_breakdown,
                 safety_gates_fired=item.safety_gates_fired,
+                shadow_prediction=item.shadow_prediction,
                 override_reason=item.override_reason,
                 reason=item.reason or "approved AI dispatch suggestion",
                 feature_snapshot=item.feature_snapshot,
@@ -784,3 +787,188 @@ async def reject_dispatch_offer(
     )
     await db.commit()
     return {"offer_id": offer.id, "status": "rejected", "reoffer": reoffer_result}
+
+
+def _serialize_model_version(m: ModelVersion) -> dict:
+    return {
+        "id": m.id,
+        "org_id": m.org_id,
+        "version": m.version,
+        "data_origin": m.data_origin,
+        "status": m.status,
+        "metrics": m.metrics,
+        "notes": m.notes,
+        "promoted_by": m.promoted_by,
+        "promoted_at": m.promoted_at.isoformat() if m.promoted_at else None,
+        "created_at": m.created_at.isoformat(),
+    }
+
+
+@router.get("/models")
+async def list_model_versions(
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List registered ML model versions; auto-seeds baseline-synthetic v3.0 if empty."""
+    require_permission(user.role, "dispatch:suggest")
+    rows = list(
+        (
+            await db.execute(
+                select(ModelVersion)
+                .where(ModelVersion.org_id == user.org_id)
+                .order_by(ModelVersion.created_at.desc())
+            )
+        ).scalars().all()
+    )
+    if not rows:
+        info = await fetch_model_info()
+        seed_row = ModelVersion(
+            org_id=user.org_id,
+            version=str(info.get("version") or "hgb-dispatch-v3.0-1m"),
+            data_origin=str(info.get("data_origin") or "baseline-synthetic"),
+            status="active",
+            metrics=info.get("metrics"),
+            notes="Auto-seeded baseline-synthetic artifact. Suitability deprecated; ETA runs in shadow mode.",
+            promoted_at=datetime.now(timezone.utc),
+        )
+        db.add(seed_row)
+        await db.commit()
+        await db.refresh(seed_row)
+        rows = [seed_row]
+    return [_serialize_model_version(r) for r in rows]
+
+
+@router.post("/models", status_code=201)
+async def register_model_version(
+    payload: ModelVersionCreate,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    require_permission(user.role, "orgs:settings")
+    row = ModelVersion(
+        org_id=user.org_id,
+        version=payload.version,
+        data_origin=payload.data_origin,
+        status=payload.status,
+        metrics=payload.metrics,
+        notes=payload.notes,
+        promoted_by=user.id if payload.status == "active" else None,
+        promoted_at=datetime.now(timezone.utc) if payload.status == "active" else None,
+    )
+    db.add(row)
+    await db.flush()
+    await write_audit_log(
+        db,
+        org_id=user.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="dispatch.model.register",
+        resource_type="model_version",
+        resource_id=row.id,
+        after_state={"version": row.version, "data_origin": row.data_origin, "status": row.status},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    await db.refresh(row)
+    return _serialize_model_version(row)
+
+
+@router.post("/models/{model_id}/promote")
+async def promote_model_version(
+    model_id: str,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    require_permission(user.role, "orgs:settings")
+    target = (await db.execute(select(ModelVersion).where(ModelVersion.id == model_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="Model version not found")
+    assert_same_org(user.role, user.org_id, target.org_id)
+
+    prev_active = list(
+        (
+            await db.execute(
+                select(ModelVersion).where(
+                    ModelVersion.org_id == target.org_id,
+                    ModelVersion.status == "active",
+                    ModelVersion.id != target.id,
+                )
+            )
+        ).scalars().all()
+    )
+    for m in prev_active:
+        m.status = "archived"
+
+    before_status = target.status
+    target.status = "active"
+    target.promoted_by = user.id
+    target.promoted_at = datetime.now(timezone.utc)
+    await write_audit_log(
+        db,
+        org_id=target.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="dispatch.model.promote",
+        resource_type="model_version",
+        resource_id=target.id,
+        before_state={"status": before_status},
+        after_state={"status": "active", "version": target.version, "archived_ids": [m.id for m in prev_active]},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    await db.refresh(target)
+    return _serialize_model_version(target)
+
+
+@router.post("/models/{model_id}/rollback")
+async def rollback_model_version(
+    model_id: str,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    require_permission(user.role, "orgs:settings")
+    target = (await db.execute(select(ModelVersion).where(ModelVersion.id == model_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="Model version not found")
+    assert_same_org(user.role, user.org_id, target.org_id)
+
+    before_status = target.status
+    target.status = "rolled_back"
+    fallback = (
+        await db.execute(
+            select(ModelVersion)
+            .where(
+                ModelVersion.org_id == target.org_id,
+                ModelVersion.id != target.id,
+                ModelVersion.status == "archived",
+            )
+            .order_by(ModelVersion.promoted_at.desc(), ModelVersion.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if fallback:
+        fallback.status = "active"
+        fallback.promoted_by = user.id
+        fallback.promoted_at = datetime.now(timezone.utc)
+
+    await write_audit_log(
+        db,
+        org_id=target.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="dispatch.model.rollback",
+        resource_type="model_version",
+        resource_id=target.id,
+        before_state={"status": before_status},
+        after_state={"status": "rolled_back", "restored_model_id": fallback.id if fallback else None},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    await db.refresh(target)
+    return {
+        "rolled_back": _serialize_model_version(target),
+        "restored_active": _serialize_model_version(fallback) if fallback else None,
+    }

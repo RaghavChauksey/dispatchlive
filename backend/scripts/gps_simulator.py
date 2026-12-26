@@ -85,6 +85,12 @@ async def main() -> None:
         ((13.0358, 77.5970), (12.9716, 77.5946)),
         ((12.9141, 77.6387), (12.9611, 77.6387)),
     ]
+    import os
+
+    sim_password = os.getenv("RIDER_PASSWORD") or os.getenv("SEED_DEMO_PASSWORD") or ""
+    if not sim_password:
+        raise RuntimeError("Set RIDER_PASSWORD (or SEED_DEMO_PASSWORD) before running scripts/gps_simulator.py")
+
     tasks = []
     for i in range(1, min(args.riders, 10) + 1):
         start, end = corridors[(i - 1) % len(corridors)]
@@ -92,7 +98,7 @@ async def main() -> None:
             simulate_rider(
                 args.base_url,
                 f"rider{i}@dispatchlive.local",
-                "Dispatch@123!",
+                sim_password,
                 start,
                 end,
                 args.interval,

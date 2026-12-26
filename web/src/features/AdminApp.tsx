@@ -912,6 +912,9 @@ export function AdminApp({
                 <div className="chip" style={{ marginTop: 8, background: "var(--secondary-soft)", color: "var(--secondary)" }}>
                   OR-Tools: {modelInfo?.ortools_available ? "Installed" : "ML-greedy fallback"}
                 </div>
+                <div className="chip" style={{ marginTop: 6, marginLeft: 6, background: "rgba(245,158,11,0.14)", color: "var(--st-at-pickup)" }}>
+                  {modelInfo?.data_origin || "baseline-synthetic"}
+                </div>
                 {modelInfo?.warning && <div style={{ fontSize: 11, color: "var(--st-at-pickup)", marginTop: 8 }}>{modelInfo.warning}</div>}
               </div>
             </div>
