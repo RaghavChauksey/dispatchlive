@@ -63,6 +63,13 @@ def mask_email(email: str | None) -> str:
 
 
 class InMemoryRateLimiter:
+    """Sliding-window rate limiter with optional Redis shared counter backend.
+
+    Uses Redis (`INCR` + `EXPIRE` fixed window per minute) when Redis is enabled &
+    connected so multiple API replicas enforce the same limit. Falls back cleanly
+    to per-process in-memory sliding window when running locally without Redis.
+    """
+
     def __init__(self) -> None:
         self._buckets: dict[str, deque[float]] = defaultdict(deque)
 
@@ -75,6 +82,22 @@ class InMemoryRateLimiter:
             return False
         dq.append(now)
         return True
+
+    async def allow_async(self, key: str, limit: int, window_sec: int = 60) -> bool:
+        from app.services.redis_store import location_cache
+
+        r = location_cache._redis
+        if r is not None:
+            try:
+                bucket = int(time.time() // max(1, window_sec))
+                rkey = f"dispatchlive:rl:{key}:{bucket}"
+                count = await r.incr(rkey)
+                if count == 1:
+                    await r.expire(rkey, max(1, window_sec) + 2)
+                return int(count) <= limit
+            except Exception:
+                pass
+        return self.allow(key, limit, float(window_sec))
 
 
 rate_limiter = InMemoryRateLimiter()

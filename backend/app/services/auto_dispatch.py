@@ -164,10 +164,24 @@ async def compute_active_rider_loads(db: AsyncSession, org_id: str) -> dict[str,
             if cat >= day_start and (st["earliest_at"] is None or cat < st["earliest_at"]):
                 st["earliest_at"] = cat
 
+    # Prefer exact rider.shift_started_at when present; fall back to earliest active order today
+    rider_rows = (
+        await db.execute(select(Rider.id, Rider.shift_started_at, Rider.on_shift).where(Rider.org_id == org_id))
+    ).all()
+    shift_starts: dict[str, datetime] = {}
+    for rid, started_at, on_shift in rider_rows:
+        if on_shift and started_at is not None:
+            sat = started_at if started_at.tzinfo else started_at.replace(tzinfo=timezone.utc)
+            shift_starts[rid] = sat
+
     out: dict[str, dict[str, float]] = {}
-    for rid, st in stats.items():
+    all_rids = set(stats.keys()) | set(shift_starts.keys())
+    for rid in all_rids:
+        st = stats.get(rid, {"active_orders": 0, "current_load_kg": 0.0, "current_load_vol": 0.0, "earliest_at": None})
         hours = 0.0
-        if st["earliest_at"] is not None:
+        if rid in shift_starts:
+            hours = max(0.0, (now - shift_starts[rid]).total_seconds() / 3600.0)
+        elif st["earliest_at"] is not None:
             hours = max(0.0, (now - st["earliest_at"]).total_seconds() / 3600.0)
         out[rid] = {
             "active_orders": int(st["active_orders"]),

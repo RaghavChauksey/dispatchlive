@@ -34,11 +34,13 @@ async def lifespan(_app: FastAPI):
     settings.validate_production_secrets()
     await init_db()
     await location_cache.connect()
+    await ws_hub.start_redis_subscriber()
     start_auto_dispatch_loop()
     try:
         yield
     finally:
         await stop_auto_dispatch_loop()
+        await ws_hub.stop_redis_subscriber()
 
 
 app = FastAPI(
@@ -65,7 +67,7 @@ async def security_and_logging_middleware(request: Request, call_next):
     start = time.monotonic()
 
     if settings.app_env != "test" and not request.url.path.startswith(("/healthz", "/readyz")):
-        if not rate_limiter.allow(f"{client_ip}:{request.url.path}", settings.rate_limit_per_minute):
+        if not await rate_limiter.allow_async(f"{client_ip}:{request.url.path}", settings.rate_limit_per_minute):
             return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
 
     response = await call_next(request)

@@ -115,6 +115,7 @@ export interface RiderRecord {
   cod_cap: number;
   current_cod: number;
   shift_hours_limit: number;
+  shift_started_at?: string | null;
   last_lat: number | null;
   last_lng: number | null;
   last_ping_at: string | null;

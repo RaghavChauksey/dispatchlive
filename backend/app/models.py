@@ -105,6 +105,7 @@ class Rider(Base):
     cod_cap: Mapped[float] = mapped_column(Float, default=10000.0, nullable=False)
     current_cod: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     shift_hours_limit: Mapped[float] = mapped_column(Float, default=8.0, nullable=False)
+    shift_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     active_device_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
     last_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_lng: Mapped[float | None] = mapped_column(Float, nullable=True)

@@ -325,6 +325,7 @@ async def list_riders(user: AuthUser = Depends(get_current_user), db: AsyncSessi
                 "cod_cap": r.cod_cap,
                 "current_cod": r.current_cod,
                 "shift_hours_limit": r.shift_hours_limit,
+                "shift_started_at": r.shift_started_at.isoformat() if r.shift_started_at else None,
                 "last_lat": r.last_lat,
                 "last_lng": r.last_lng,
                 "last_ping_at": r.last_ping_at.isoformat() if r.last_ping_at else None,
@@ -359,6 +360,7 @@ async def toggle_shift(
     before = {"on_shift": rider.on_shift, "status": rider.status}
     rider.on_shift = payload.on_shift
     rider.status = "available" if payload.on_shift else "offline"
+    rider.shift_started_at = datetime.now(timezone.utc) if payload.on_shift else None
     await write_audit_log(
         db,
         org_id=user.org_id,
