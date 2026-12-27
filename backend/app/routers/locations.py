@@ -44,21 +44,24 @@ async def ingest_location_batch(
         )
 
     settings = get_settings()
+    rider_id = rider.id
+    rider_org_id = rider.org_id
+    rider_status = rider.status
     inserted = 0
     duplicates = 0
-    latest_ping = None
+    latest_ping_data: dict | None = None
 
     for p in sorted(payload.pings, key=lambda x: x.seq):
         exists_res = await db.execute(
-            select(LocationPing.id).where(LocationPing.rider_id == rider.id, LocationPing.seq == p.seq)
+            select(LocationPing.id).where(LocationPing.rider_id == rider_id, LocationPing.seq == p.seq)
         )
         if exists_res.scalar_one_or_none():
             duplicates += 1
             continue
         rec_at = p.recorded_at if p.recorded_at.tzinfo else p.recorded_at.replace(tzinfo=timezone.utc)
         ping = LocationPing(
-            org_id=rider.org_id,
-            rider_id=rider.id,
+            org_id=rider_org_id,
+            rider_id=rider_id,
             seq=p.seq,
             lat=p.lat,
             lng=p.lng,
@@ -68,58 +71,66 @@ async def ingest_location_batch(
             battery_pct=p.battery_pct,
             recorded_at=rec_at,
         )
-        db.add(ping)
         try:
-            await db.flush()
+            async with db.begin_nested():
+                db.add(ping)
+                await db.flush()
             inserted += 1
-            latest_ping = ping
+            latest_ping_data = {
+                "seq": p.seq,
+                "lat": p.lat,
+                "lng": p.lng,
+                "speed_mps": p.speed_mps,
+                "heading": p.heading,
+                "battery_pct": p.battery_pct,
+                "recorded_at": rec_at,
+            }
         except IntegrityError:
-            await db.rollback()
             duplicates += 1
 
     geofence_suggestions: list[dict] = []
-    if latest_ping is not None:
-        rider.last_lat = latest_ping.lat
-        rider.last_lng = latest_ping.lng
-        rider.last_ping_at = latest_ping.recorded_at
+    if latest_ping_data is not None:
+        rider.last_lat = latest_ping_data["lat"]
+        rider.last_lng = latest_ping_data["lng"]
+        rider.last_ping_at = latest_ping_data["recorded_at"]
 
         pos_payload = {
-            "rider_id": rider.id,
-            "org_id": rider.org_id,
-            "seq": latest_ping.seq,
-            "lat": latest_ping.lat,
-            "lng": latest_ping.lng,
-            "speed_mps": latest_ping.speed_mps,
-            "heading": latest_ping.heading,
-            "battery_pct": latest_ping.battery_pct,
-            "status": rider.status,
-            "recorded_at": latest_ping.recorded_at.isoformat(),
+            "rider_id": rider_id,
+            "org_id": rider_org_id,
+            "seq": latest_ping_data["seq"],
+            "lat": latest_ping_data["lat"],
+            "lng": latest_ping_data["lng"],
+            "speed_mps": latest_ping_data["speed_mps"],
+            "heading": latest_ping_data["heading"],
+            "battery_pct": latest_ping_data["battery_pct"],
+            "status": rider_status,
+            "recorded_at": latest_ping_data["recorded_at"].isoformat(),
         }
-        await location_cache.set_rider_position(rider.org_id, rider.id, pos_payload)
+        await location_cache.set_rider_position(rider_org_id, rider_id, pos_payload)
 
         # Geofence auto-suggestions within 50m for active assigned orders
         ord_res = await db.execute(
             select(Order).where(
-                Order.assigned_rider_id == rider.id,
+                Order.assigned_rider_id == rider_id,
                 Order.status.in_(ACTIVE_TRACKING_STATUSES),
             )
         )
         for o in ord_res.scalars().all():
             if o.status == "ACCEPTED":
-                dist = haversine_meters(latest_ping.lat, latest_ping.lng, o.pickup_lat, o.pickup_lng)
+                dist = haversine_meters(latest_ping_data["lat"], latest_ping_data["lng"], o.pickup_lat, o.pickup_lng)
                 if dist <= settings.geofence_radius_meters:
                     geofence_suggestions.append(
                         {"order_id": o.id, "suggested_status": "ARRIVED_PICKUP", "distance_m": round(dist, 1)}
                     )
             elif o.status in ("PICKED_UP", "IN_TRANSIT"):
-                dist = haversine_meters(latest_ping.lat, latest_ping.lng, o.drop_lat, o.drop_lng)
+                dist = haversine_meters(latest_ping_data["lat"], latest_ping_data["lng"], o.drop_lat, o.drop_lng)
                 if dist <= settings.geofence_radius_meters:
                     geofence_suggestions.append(
                         {"order_id": o.id, "suggested_status": "ARRIVED_DROP", "distance_m": round(dist, 1)}
                     )
 
         await db.commit()
-        await ws_hub.broadcast_location(rider.org_id, rider.id, pos_payload)
+        await ws_hub.broadcast_location(rider_org_id, rider_id, pos_payload)
     else:
         await db.commit()
 

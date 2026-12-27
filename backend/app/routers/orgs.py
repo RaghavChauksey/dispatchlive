@@ -8,7 +8,7 @@ from app.auth import AuthUser, get_current_user, get_user_roles
 from app.db import get_db
 from app.models import CodDeposit, CodLedger, Organisation, Rider, RiderApplication, Role, User, UserRole, Vehicle
 from app.rbac import ROLES, assert_same_org, require_permission
-from app.schemas import CodDepositRequest, OrgCreate, OrgSettingsUpdate, RiderApplicationCreate, RiderShiftRequest, RoleChangeRequest, UserCreate, VehicleCreate
+from app.schemas import CodDepositRequest, OrgCreate, OrgSettingsUpdate, RiderApplicationCreate, RiderEnrollUserRequest, RiderShiftRequest, RoleChangeRequest, UserCreate, VehicleCreate
 from app.security import encrypt_pii, hash_password, mask_phone, decrypt_pii
 from app.services.audit import write_audit_log
 from app.services.auto_dispatch import set_org_auto_paused
@@ -538,6 +538,94 @@ async def reject_rider_application(
     )
     await db.commit()
     return {"status": "rejected", "id": app_row.id}
+
+
+@router.post("/riders/enroll-user", status_code=201)
+async def enroll_user_as_rider(
+    payload: RiderEnrollUserRequest,
+    request: Request,
+    user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Enroll an existing org user (e.g. staff/dispatcher) directly as a Fleet Rider."""
+    require_permission(user.role, "users:manage")
+    target = (await db.execute(select(User).where(User.id == payload.user_id))).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    assert_same_org(user.role, user.org_id, target.org_id)
+
+    existing_rider = (await db.execute(select(Rider).where(Rider.user_id == target.id))).scalar_one_or_none()
+    if existing_rider:
+        raise HTTPException(status_code=409, detail="User is already enrolled as a Fleet Rider")
+
+    veh = Vehicle(
+        org_id=target.org_id,
+        plate_number=payload.plate_number.strip().upper(),
+        vehicle_type=payload.vehicle_type,
+        capacity_kg=payload.capacity_kg,
+        capacity_vol=payload.capacity_vol,
+        cold_chain=payload.cold_chain,
+    )
+    db.add(veh)
+    await db.flush()
+
+    rider = Rider(
+        org_id=target.org_id,
+        user_id=target.id,
+        vehicle_id=veh.id,
+        on_shift=False,
+        status="offline",
+        last_lat=12.9716,
+        last_lng=77.5946,
+    )
+    db.add(rider)
+
+    rider_role = (await db.execute(select(Role).where(Role.org_id == target.org_id, Role.name == "rider"))).scalar_one_or_none()
+    if not rider_role:
+        rider_role = Role(org_id=target.org_id, name="rider")
+        db.add(rider_role)
+        await db.flush()
+
+    if payload.switch_to_rider:
+        existing_links = (await db.execute(select(UserRole).where(UserRole.user_id == target.id))).scalars().all()
+        for lnk in existing_links:
+            await db.delete(lnk)
+        await db.flush()
+        db.add(UserRole(org_id=target.org_id, user_id=target.id, role_id=rider_role.id))
+        target.token_version += 1
+    else:
+        has_rider = (
+            await db.execute(select(UserRole).where(UserRole.user_id == target.id, UserRole.role_id == rider_role.id))
+        ).scalar_one_or_none()
+        if not has_rider:
+            db.add(UserRole(org_id=target.org_id, user_id=target.id, role_id=rider_role.id))
+
+    await db.flush()
+    await write_audit_log(
+        db,
+        org_id=target.org_id,
+        actor_id=user.id,
+        actor_role=user.role,
+        action="rider.enroll_user",
+        resource_type="rider",
+        resource_id=rider.id,
+        after_state={
+            "user_id": target.id,
+            "email": target.email,
+            "vehicle_type": veh.vehicle_type,
+            "plate_number": veh.plate_number,
+            "switch_to_rider": payload.switch_to_rider,
+        },
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {
+        "rider_id": rider.id,
+        "user_id": target.id,
+        "vehicle_id": veh.id,
+        "plate_number": veh.plate_number,
+        "switched_to_rider": payload.switch_to_rider,
+    }
 
 
 @router.get("/orgs/settings")

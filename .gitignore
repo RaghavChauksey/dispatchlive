@@ -15,6 +15,7 @@ venv/
 .coverage
 .coverage.*
 htmlcov/
+exports/
 *.db
 *.sqlite
 *.sqlite3

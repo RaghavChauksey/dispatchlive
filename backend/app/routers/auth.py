@@ -149,7 +149,8 @@ async def create_staff_invite(
 
 @router.post("/register-invite", response_model=TokenResponse, status_code=201)
 async def register_with_invite(payload: InviteRegisterRequest, request: Request, db: AsyncSession = Depends(get_db)):
-    token_hash = _hash_invite_token(payload.invite_token.strip())
+    clean_token = "".join(payload.invite_token.split())
+    token_hash = _hash_invite_token(clean_token)
     invite = (await db.execute(select(StaffInvite).where(StaffInvite.token_hash == token_hash))).scalar_one_or_none()
     if not invite:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid invite token")
@@ -180,6 +181,30 @@ async def register_with_invite(payload: InviteRegisterRequest, request: Request,
     db.add(user)
     await db.flush()
     db.add(UserRole(org_id=invite.org_id, user_id=user.id, role_id=role_obj.id))
+    if invite.role_name == "rider":
+        from app.models import Vehicle
+
+        veh = Vehicle(
+            org_id=invite.org_id,
+            plate_number=f"QR-{user.id[:6].upper()}",
+            vehicle_type="ev_scooter",
+            capacity_kg=30.0,
+            capacity_vol=0.4,
+            cold_chain=False,
+        )
+        db.add(veh)
+        await db.flush()
+        db.add(
+            Rider(
+                org_id=invite.org_id,
+                user_id=user.id,
+                vehicle_id=veh.id,
+                on_shift=False,
+                status="offline",
+                last_lat=12.9716,
+                last_lng=77.5946,
+            )
+        )
     invite.used_at = datetime.now(timezone.utc)
 
     access = create_access_token(user, [invite.role_name], device_id=payload.device_uid)

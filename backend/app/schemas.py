@@ -23,7 +23,7 @@ class RegisterRequest(BaseModel):
 
 class StaffInviteCreate(BaseModel):
     email: str
-    role: str = Field(pattern="^(admin|dispatcher|auditor)$")
+    role: str = Field(pattern="^(admin|dispatcher|auditor|rider)$")
     expires_hours: int = Field(default=48, ge=1, le=336)
 
 
@@ -43,6 +43,16 @@ class RiderApplicationCreate(BaseModel):
     capacity_vol: float = Field(gt=0, default=0.4)
     cold_chain: bool = False
     license_number: str | None = None
+
+
+class RiderEnrollUserRequest(BaseModel):
+    user_id: str
+    vehicle_type: str = "ev_scooter"
+    plate_number: str = Field(min_length=2, max_length=50)
+    capacity_kg: float = Field(gt=0, default=30.0)
+    capacity_vol: float = Field(gt=0, default=0.4)
+    cold_chain: bool = False
+    switch_to_rider: bool = True
 
 
 class RefreshRequest(BaseModel):

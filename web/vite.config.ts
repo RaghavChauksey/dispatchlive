@@ -21,6 +21,7 @@ export default defineConfig({
   server: {
     host: true, // Accessible from mobile phones on the same Wi-Fi LAN
     port: Number(process.env.VITE_PORT || 5173),
+    allowedHosts: [".trycloudflare.com"],
     proxy: {
       "/api": apiTarget,
       "/ws": { target: wsTarget, ws: true },

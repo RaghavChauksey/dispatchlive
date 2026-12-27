@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { QRCodeSVG } from "qrcode.react";
 import {
   Activity,
   Bell,
@@ -150,7 +151,13 @@ export function AdminApp({
   const [createOpen, setCreateOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState<"dispatcher" | "admin" | "auditor">("dispatcher");
+  const [inviteRole, setInviteRole] = useState<"dispatcher" | "admin" | "auditor" | "rider">("dispatcher");
+  const [enrollTarget, setEnrollTarget] = useState<{ id: string; full_name: string; email: string } | null>(null);
+  const [enrollVehicle, setEnrollVehicle] = useState("ev_scooter");
+  const [enrollPlate, setEnrollPlate] = useState("");
+  const [enrollCapKg, setEnrollCapKg] = useState(30);
+  const [enrollCold, setEnrollCold] = useState(false);
+  const [enrollSwitchRole, setEnrollSwitchRole] = useState(true);
   const [createdInviteToken, setCreatedInviteToken] = useState<string | null>(null);
   const [newOrder, setNewOrder] = useState({
     pickup_address: "MG Road Hub, Bengaluru",
@@ -205,6 +212,9 @@ export function AdminApp({
     return () => clearTimeout(t);
   }, [createOpen, newOrder.pickup_lat, newOrder.pickup_lng, newOrder.drop_lat, newOrder.drop_lng, newOrder.weight_kg, newOrder.is_bulky, newOrder.narrow_lane, newOrder.temp_control, newOrder.urgency]);
   const [codDeposits, setCodDeposits] = useState<CodDepositRecord[]>([]);
+  const [staffUsers, setStaffUsers] = useState<
+    { id: string; full_name: string; email: string; phone_masked: string; roles: string[]; is_active: boolean }[]
+  >([]);
   const canAudit = ["super_admin", "admin", "auditor"].includes(userRole);
   const canDispatch = ["super_admin", "admin", "dispatcher"].includes(userRole);
   const canManage = ["super_admin", "admin"].includes(userRole);
@@ -212,7 +222,14 @@ export function AdminApp({
   useEffect(() => {
     if (!canManage) return;
     apiFetch<CodDepositRecord[]>("/api/v1/riders/cod/deposits").then(setCodDeposits).catch(() => {});
-  }, [canManage, orders.length]);
+    apiFetch<{ id: string; full_name: string; email: string; phone_masked: string; roles: string[]; is_active: boolean }[]>("/api/v1/users")
+      .then((list) =>
+        setStaffUsers(
+          list.filter((u) => u.roles.some((r) => ["super_admin", "admin", "dispatcher", "auditor"].includes(r)))
+        )
+      )
+      .catch(() => {});
+  }, [canManage, orders.length, section]);
 
   async function handleCodDeposit(id: string, action: "approve" | "reject") {
     try {
@@ -427,6 +444,33 @@ export function AdminApp({
     }
   }
 
+  async function enrollUserAsRider() {
+    if (!enrollTarget || !enrollPlate.trim()) return;
+    try {
+      await apiFetch("/api/v1/riders/enroll-user", {
+        method: "POST",
+        body: JSON.stringify({
+          user_id: enrollTarget.id,
+          vehicle_type: enrollVehicle,
+          plate_number: enrollPlate.trim(),
+          capacity_kg: Number(enrollCapKg) || 30,
+          cold_chain: enrollCold,
+          switch_to_rider: enrollSwitchRole,
+        }),
+      });
+      onNotify(
+        enrollSwitchRole
+          ? `${enrollTarget.full_name} added to Fleet Riders (switched to Rider App — have them sign in again).`
+          : `${enrollTarget.full_name} added to Fleet Riders.`
+      );
+      setEnrollTarget(null);
+      setEnrollPlate("");
+      onRefresh();
+    } catch (e: any) {
+      onNotify(e.message || "Could not enroll user as Fleet Rider");
+    }
+  }
+
   async function handleApplication(id: string, action: "approve" | "reject") {
     try {
       await apiFetch(`/api/v1/riders/applications/${id}/${action}`, { method: "POST" });
@@ -451,7 +495,7 @@ export function AdminApp({
     { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard size={18} /> },
     { id: "map", label: "Live Map", icon: <Map size={18} /> },
     { id: "orders", label: "Orders", icon: <Package size={18} /> },
-    { id: "riders", label: "Riders & Apps", icon: <Truck size={18} /> },
+    { id: "riders", label: "Team & Riders", icon: <Truck size={18} /> },
     { id: "customers", label: "Customers", icon: <Users size={18} /> },
     { id: "rules", label: "AI Dispatch", icon: <Bot size={18} /> },
     { id: "reports", label: "Reports", icon: <Activity size={18} /> },
@@ -766,8 +810,58 @@ export function AdminApp({
               {canManage && (
                 <div className="card">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
-                    <h3 style={{ margin: 0 }}>Rider Applications ({applications.filter((a) => a.status === "pending").length} pending)</h3>
+                    <h3 style={{ margin: 0 }}>Staff &amp; Team ({staffUsers.length})</h3>
                     <button className="btn-primary" onClick={() => { setCreatedInviteToken(null); setInviteOpen(true); }}><UserPlus size={14} /> Invite Staff</button>
+                  </div>
+                  <div className="table-scroll">
+                    <table className="table">
+                      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Phone</th><th>Status</th><th>Action</th></tr></thead>
+                      <tbody>
+                        {staffUsers.map((u) => {
+                          const alreadyRider = riders.some((r) => r.user_id === u.id);
+                          const isSelfAdmin = u.roles.includes("super_admin");
+                          return (
+                            <tr key={u.id}>
+                              <td><strong>{u.full_name}</strong></td>
+                              <td>{u.email}</td>
+                              <td>
+                                <span className="chip" style={{ background: "var(--primary-soft)", color: "var(--primary)", fontSize: 11 }}>
+                                  {u.roles.join(", ")}
+                                </span>
+                              </td>
+                              <td>{u.phone_masked || "—"}</td>
+                              <td>{u.is_active ? "Active" : "Disabled"}</td>
+                              <td>
+                                {alreadyRider ? (
+                                  <span style={{ fontSize: 11, color: "var(--secondary)", fontWeight: 700 }}>In Fleet</span>
+                                ) : isSelfAdmin ? (
+                                  <span style={{ fontSize: 11, color: "var(--muted)" }}>—</span>
+                                ) : (
+                                  <button
+                                    style={{ minHeight: 30, padding: "4px 8px", fontSize: 11 }}
+                                    onClick={() => {
+                                      setEnrollTarget({ id: u.id, full_name: u.full_name, email: u.email });
+                                      setEnrollPlate(`KA-01-DL-${Math.floor(1000 + Math.random() * 8999)}`);
+                                      setEnrollSwitchRole(true);
+                                    }}
+                                  >
+                                    + Add as Rider
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {canManage && (
+                <div className="card">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                    <h3 style={{ margin: 0 }}>Rider Applications ({applications.filter((a) => a.status === "pending").length} pending)</h3>
                   </div>
                   {applications.length === 0 ? (
                     <div style={{ color: "var(--muted)", fontSize: 13 }}>No rider applications submitted yet.</div>
@@ -1135,22 +1229,119 @@ export function AdminApp({
         </div>
       )}
 
+      {enrollTarget && (
+        <div className="modal-backdrop">
+          <div className="modal" style={{ maxWidth: 420, display: "flex", flexDirection: "column", gap: 10 }}>
+            <h3 style={{ margin: 0 }}>Add {enrollTarget.full_name} as Fleet Rider</h3>
+            <div style={{ fontSize: 12, color: "var(--muted)" }}>{enrollTarget.email}</div>
+            <label style={{ fontSize: 12, fontWeight: 600 }}>
+              Vehicle Type
+              <select value={enrollVehicle} onChange={(e) => setEnrollVehicle(e.target.value)} style={{ marginTop: 4 }}>
+                <option value="ev_scooter">EV Scooter</option>
+                <option value="bike">Bike</option>
+                <option value="motorbike">Motorbike</option>
+                <option value="bicycle">Bicycle</option>
+                <option value="cargo_bike">Cargo Bike</option>
+                <option value="car">Car</option>
+                <option value="tempo">Tempo (Bulky)</option>
+                <option value="tata_ace">Tata Ace (Bulky)</option>
+                <option value="mini_truck">Mini Truck (Bulky)</option>
+                <option value="van">Van (Bulky)</option>
+                <option value="refrigerated_van">Refrigerated Van (Bulky + Cold)</option>
+              </select>
+            </label>
+            <label style={{ fontSize: 12, fontWeight: 600 }}>
+              Plate Number
+              <input value={enrollPlate} onChange={(e) => setEnrollPlate(e.target.value)} placeholder="e.g. KA-01-DL-2040" style={{ marginTop: 4 }} />
+            </label>
+            <label style={{ fontSize: 12, fontWeight: 600 }}>
+              Capacity (kg)
+              <input type="number" min={1} value={enrollCapKg} onChange={(e) => setEnrollCapKg(Number(e.target.value))} style={{ marginTop: 4 }} />
+            </label>
+            <label style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+              <span>Cold-chain storage</span>
+              <input type="checkbox" checked={enrollCold} onChange={(e) => setEnrollCold(e.target.checked)} style={{ width: 18, minHeight: 18 }} />
+            </label>
+            <label style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--muted)" }}>
+              <span>Switch login UI to Rider App (recommended for GPS)</span>
+              <input type="checkbox" checked={enrollSwitchRole} onChange={(e) => setEnrollSwitchRole(e.target.checked)} style={{ width: 18, minHeight: 18 }} />
+            </label>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 4 }}>
+              <button onClick={() => setEnrollTarget(null)}>Cancel</button>
+              <button className="btn-teal" onClick={enrollUserAsRider} disabled={!enrollPlate.trim()}>Enroll as Rider</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {inviteOpen && (
         <div className="modal-backdrop">
           <div className="modal" style={{ maxWidth: 460, display: "flex", flexDirection: "column", gap: 10 }}>
             <h3 style={{ margin: 0 }}>Create Staff Invite</h3>
             <input value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} placeholder="Staff email" />
             <select value={inviteRole} onChange={(e) => setInviteRole(e.target.value as any)}>
+              <option value="rider">Fleet Rider (Mobile GPS App)</option>
               <option value="dispatcher">Dispatcher</option>
               <option value="auditor">Auditor</option>
               <option value="admin">Admin</option>
             </select>
-            {createdInviteToken && (
-              <div className="card" style={{ background: "var(--primary-soft)", borderColor: "var(--primary)", fontSize: 12 }}>
-                <div style={{ fontWeight: 700 }}>One-time invite token (share with invitee):</div>
-                <code style={{ wordBreak: "break-all" }}>{createdInviteToken}</code>
-              </div>
-            )}
+            {createdInviteToken && (() => {
+              const inviteUrl = `${window.location.origin}/?invite=${encodeURIComponent(createdInviteToken)}`;
+              return (
+                <div
+                  className="card"
+                  style={{
+                    background: "var(--primary-soft)",
+                    borderColor: "var(--primary)",
+                    fontSize: 12,
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: 14,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, textAlign: "center" }}>
+                    Scan QR to join as <strong>{inviteRole}</strong>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--muted)", textAlign: "center" }}>
+                    {inviteEmail.trim()} • Single-use • Expires in 48h
+                  </div>
+                  <div style={{ background: "#fff", padding: 12, borderRadius: 12, border: "1px solid #e2e8f0" }}>
+                    <QRCodeSVG value={inviteUrl} size={184} level="M" includeMargin={false} />
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ minHeight: 34, padding: "4px 12px", fontSize: 12 }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(inviteUrl);
+                        onNotify("Invite link copied!");
+                      }}
+                    >
+                      Copy Link
+                    </button>
+                    <button
+                      type="button"
+                      style={{ minHeight: 34, padding: "4px 12px", fontSize: 12 }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(createdInviteToken);
+                        onNotify("Invite token copied!");
+                      }}
+                    >
+                      Copy Token
+                    </button>
+                  </div>
+                  <details style={{ width: "100%", fontSize: 11, color: "var(--muted)" }}>
+                    <summary style={{ cursor: "pointer", textAlign: "center" }}>Show raw token</summary>
+                    <code style={{ display: "block", marginTop: 6, wordBreak: "break-all", userSelect: "all", textAlign: "center" }}>
+                      {createdInviteToken}
+                    </code>
+                  </details>
+                </div>
+              );
+            })()}
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <button onClick={() => setInviteOpen(false)}>Close</button>
               <button className="btn-teal" onClick={createInvite} disabled={!inviteEmail.trim()}>Generate Invite</button>

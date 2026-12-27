@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { ArrowRight, Eye, EyeOff, Moon, Sun, UserPlus } from "lucide-react";
 
 export interface AuthUserSession {
@@ -36,10 +36,23 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
   const [fullName, setFullName] = useState("");
   const [phone, setPhone] = useState("");
   const [inviteToken, setInviteToken] = useState("");
+  const [inviteFromQr, setInviteFromQr] = useState(false);
   const [showPw, setShowPw] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const qrToken = params.get("invite");
+    if (qrToken && qrToken.trim()) {
+      setInviteToken(qrToken.replace(/\s+/g, ""));
+      setInviteFromQr(true);
+      setMode("invite");
+      setNotice("Invite loaded from QR code — enter your name and password below to activate your account.");
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+  }, []);
 
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
@@ -138,7 +151,7 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          invite_token: inviteToken.trim(),
+          invite_token: inviteToken.replace(/\s+/g, ""),
           full_name: fullName.trim(),
           phone: phone.trim() || null,
           password,
@@ -341,20 +354,53 @@ export function AuthPage({ dark, onToggleTheme, onAuthenticated }: Props) {
             <div>
               <h2 style={{ margin: "0 0 4px", fontSize: 22 }}>Staff invite signup</h2>
               <p style={{ margin: 0, fontSize: 13, color: "var(--muted)" }}>
-                Enter the single-use invite token provided by your organisation admin.
+                {inviteFromQr
+                  ? "Scanned from your admin's QR invite. Complete your details below."
+                  : "Scan your admin's QR invite with your phone camera, or paste the single-use invite token."}
               </p>
             </div>
-            <div>
-              <label style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>Invite token</label>
-              <input
-                type="text"
-                required
-                value={inviteToken}
-                onChange={(e) => setInviteToken(e.target.value)}
-                placeholder="Paste invite token"
-                style={{ marginTop: 4 }}
-              />
-            </div>
+            {inviteFromQr ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  background: "var(--secondary-soft)",
+                  border: "1px solid var(--secondary)",
+                  fontSize: 12,
+                  fontWeight: 700,
+                  color: "var(--secondary)",
+                }}
+              >
+                <span>✓ Invite loaded from QR code</span>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ minHeight: 26, padding: "2px 6px", fontSize: 11, color: "var(--muted)" }}
+                  onClick={() => {
+                    setInviteFromQr(false);
+                    setInviteToken("");
+                  }}
+                >
+                  Change
+                </button>
+              </div>
+            ) : (
+              <div>
+                <label style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>Invite token</label>
+                <input
+                  type="text"
+                  required
+                  value={inviteToken}
+                  onChange={(e) => setInviteToken(e.target.value)}
+                  placeholder="Scan QR or paste invite token"
+                  style={{ marginTop: 4 }}
+                />
+              </div>
+            )}
             <div>
               <label style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>Full name</label>
               <input type="text" required value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder="e.g. Priya Sharma" style={{ marginTop: 4 }} />
