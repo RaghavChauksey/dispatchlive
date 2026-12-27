@@ -38,6 +38,7 @@ export function RiderApp({
   onLogout,
 }: Props) {
   const [tab, setTab] = useState<"home" | "active" | "profile">("home");
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [queuedCount, setQueuedCount] = useState(0);
   const [geofenceHint, setGeofenceHint] = useState<string | null>(null);
   const [otpEntry, setOtpEntry] = useState("");
@@ -165,7 +166,9 @@ export function RiderApp({
   const [hasSig, setHasSig] = useState(false);
   const seqRef = useRef(Math.floor(Date.now() / 1000));
 
-  const activeOrder = orders.find((o) => !["DELIVERED", "FAILED", "CANCELLED"].includes(o.status));
+  const activeOrder =
+    (selectedOrderId ? orders.find((o) => o.id === selectedOrderId) : undefined) ||
+    orders.find((o) => !["DELIVERED", "FAILED", "CANCELLED"].includes(o.status));
   const unreadCount = notifications.filter((n) => n.status !== "read").length;
   const codRatio = Math.min(1, (riderProfile?.current_cod || 0) / Math.max(1, riderProfile?.cod_cap || 1));
   const codColor = codRatio >= 0.85 ? "var(--st-failed)" : codRatio >= 0.6 ? "var(--st-at-pickup)" : "var(--secondary)";
@@ -409,7 +412,7 @@ export function RiderApp({
                 <div style={{ color: "var(--muted)", fontSize: 13 }}>No orders assigned yet. Go online to receive dispatches.</div>
               ) : (
                 orders.map((o) => (
-                  <div key={o.id} className="card" style={{ marginTop: 8, cursor: "pointer" }} onClick={() => setTab("active")}>
+                  <div key={o.id} className="card" style={{ marginTop: 8, cursor: "pointer" }} onClick={() => { setSelectedOrderId(o.id); setTab("active"); }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                       <strong>{o.external_ref}</strong>
                       <StatusChip status={o.status} />
